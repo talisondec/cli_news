@@ -34,7 +34,7 @@
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 
-#define VERSION     "0.5"
+#define VERSION     "0.6"
 #define MAX_FEED    (8UL * 1024UL * 1024UL)
 #define TITLE_MAX   512
 #define LINK_MAX    2048
@@ -49,6 +49,8 @@
 #define KEY_RESIZE 1003
 #define KEY_RIGHT  1004
 #define KEY_LEFT   1005
+#define KEY_HOME   1006
+#define KEY_END    1007
 
 #define NO_MATCH   ((size_t)-1)
 #define HIT_ATTR   "\033[0;30;43m"       /* search match: black on yellow */
@@ -843,11 +845,12 @@ static int byte_ready(void)
  */
 static int read_key(void)
 {
-    unsigned char c, d;
+    unsigned char c, d, seq[16];
     ssize_t r;
     fd_set fds;
     struct timeval tv;
     int n, rr, cc;
+    size_t slen = 0;
 
     for (;;) {
         FD_ZERO(&fds);
@@ -876,12 +879,24 @@ static int read_key(void)
     for (;;) {
         if (!byte_ready() || read(STDIN_FILENO, &d, 1) != 1)
             return KEY_NONE;
+        if (slen < sizeof seq - 1) seq[slen++] = d;
         if (d >= 0x40 && d <= 0x7e) break;
     }
+    seq[slen] = '\0';
     if (d == 'A') return KEY_UP;
     if (d == 'B') return KEY_DOWN;
     if (d == 'C') return KEY_RIGHT;
     if (d == 'D') return KEY_LEFT;
+    if (d == 'H') return KEY_HOME;
+    if (d == 'F') return KEY_END;
+    if (d == '~') {
+        if (strcmp((char *)seq, "1~") == 0 ||
+            strcmp((char *)seq, "7~") == 0)
+            return KEY_HOME;
+        if (strcmp((char *)seq, "4~") == 0 ||
+            strcmp((char *)seq, "8~") == 0)
+            return KEY_END;
+    }
     return KEY_NONE;
 }
 
@@ -1291,8 +1306,8 @@ static void copy_cut(char *dst, const char *src, size_t max)
 static void draw(void)
 {
     static const char help[] =
-        " N/P scroll | Up/Dn select | Enter open | F add | S search"
-        " | R refresh | Q quit";
+        " N/P scroll | Home/End | Up/Dn select | Enter open | F add"
+        " | S search | C clear | R refresh | Q quit";
     static const char shelp[] =
         " Down/Right next | Up/Left prev | Enter open | Esc/Q ends search";
     int rows, cols, n, d, r, idx, h, tl, w, hp = 0, ht = 0;
@@ -1513,6 +1528,37 @@ static void load_cache(void)
     fclose(f);
 }
 
+/* Rewrite cache_path from the remaining items in memory. */
+static int save_cache(void)
+{
+    char tmp[PBUF + 16];
+    FILE *f;
+    size_t i;
+
+    if (strlen(cache_path) + 5 >= sizeof tmp) return -1;
+    strcpy(tmp, cache_path);
+    strcat(tmp, ".tmp");
+
+    f = fopen(tmp, "w");
+    if (!f) return -1;
+    for (i = 0; i < all.n; i++) {
+        if (fprintf(f, "%s\t%s\n", all.v[i].title, all.v[i].link) < 0) {
+            fclose(f);
+            remove(tmp);
+            return -1;
+        }
+    }
+    if (fclose(f) != 0) {
+        remove(tmp);
+        return -1;
+    }
+    if (rename(tmp, cache_path) != 0) {
+        remove(tmp);
+        return -1;
+    }
+    return 0;
+}
+
 /* New items are appended oldest-first so the newest ends up last. */
 static int merge_items(struct List *fresh)
 {
@@ -1609,6 +1655,64 @@ static void add_feed_ui(void)
         sprintf(status_msg, "Feed added: %d new item(s).", added);
         if (added > 0) sel = top = 0;
     }
+}
+
+static void clear_cache_ui(void)
+{
+    char in[64], *endp;
+    unsigned long val;
+    size_t i, count, rem;
+
+    if (all.n == 0) {
+        set_msg("Cache is already empty.");
+        return;
+    }
+    if (!prompt_line("Delete oldest N items (Esc cancels): ", in, sizeof in))
+        return;
+    if (in[0] == '\0') {
+        set_msg("Invalid number: digits only.");
+        return;
+    }
+    for (i = 0; in[i]; i++) {
+        if (!isdigit((unsigned char)in[i])) {
+            set_msg("Invalid input: positive integers only.");
+            return;
+        }
+    }
+    errno = 0;
+    val = strtoul(in, &endp, 10);
+    if (errno == ERANGE || *endp != '\0' || val == 0UL) {
+        set_msg("Invalid number: must be between 1 and cache size.");
+        return;
+    }
+    if (val > (unsigned long)all.n) {
+        sprintf(status_msg, "Too large: only %lu item(s) in cache.",
+                (unsigned long)all.n);
+        return;
+    }
+
+    count = (size_t)val;
+    for (i = 0; i < count; i++) {
+        free(all.v[i].title);
+        free(all.v[i].link);
+    }
+    rem = all.n - count;
+    if (rem > 0)
+        memmove(all.v, all.v + count, rem * sizeof *all.v);
+    all.n = rem;
+
+    if (all.n == 0) {
+        sel = top = 0;
+    } else if (sel >= (int)all.n) {
+        sel = (int)all.n - 1;
+    }
+
+    if (save_cache() != 0)
+        sprintf(status_msg, "Removed %lu item(s), but failed to rewrite cache.",
+                (unsigned long)count);
+    else
+        sprintf(status_msg, "Deleted %lu oldest item(s).",
+                (unsigned long)count);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1786,6 +1890,18 @@ int main(void)
             lv = last_visible(top, rows, cols);
             if (sel > lv) sel = lv;
             break;
+        case KEY_HOME:
+            if (!searching && n > 0) {
+                sel = 0;
+                top = 0;
+            }
+            break;
+        case KEY_END:
+            if (!searching && n > 0) {
+                sel = n - 1;
+                top = max_top(rows, cols);
+            }
+            break;
         case KEY_DOWN: case KEY_RIGHT:
             if (searching) {
                 if (hit_next(&hit)) sel = hit.d;
@@ -1802,6 +1918,10 @@ int main(void)
             break;
         case 's': case 'S':
             search_ui();
+            break;
+        case 'c': case 'C':
+            clear_cache_ui();
+            if (searching) search_anchor();
             break;
         case '\n': case '\r':
             if (n > 0) {
@@ -1824,3 +1944,4 @@ int main(void)
     fflush(stdout);
     return 0;
 }
+
