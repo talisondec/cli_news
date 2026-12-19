@@ -26,13 +26,6 @@
  * external tool (curl, fetch, wget or ftp). Terminal handling uses plain
  * VT100/ANSI escape sequences, so no curses is required.
  */
-
-/*
- * clinews - CLI NEWS: a tiny terminal RSS/Atom reader.
- * ANSI C (C89) + POSIX. Needs only libc. Feeds are downloaded by an
- * external tool (curl, fetch, wget or ftp). Terminal handling uses plain
- * VT100/ANSI escape sequences, so no curses is required.
- */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
