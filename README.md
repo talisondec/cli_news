@@ -13,6 +13,9 @@ such as Firefox or Chromium.
 - Headline list showing **title**, **site** and the **full link address**
   (long headlines and links wrap over several lines instead of being cut off)
 - Keyboard-only navigation
+- **Search** with every match highlighted in the headline, site and link,
+  and a keyboard shortcut to jump from match to match (case-insensitive, also
+  for accented letters such as `ação` and `AÇÃO`)
 - Feeds are downloaded with `curl`, `fetch`, `wget` or `ftp`, whichever is
   installed
 - RSS 2.0 and Atom support with a forgiving hand-written parser
@@ -55,8 +58,27 @@ saved and downloaded immediately.
 | `Up` / `Down`    | Move the selection                       |
 | `Enter`          | Open the selected link in the browser    |
 | `F`              | Add a new feed (`Esc` cancels)           |
+| `S`              | Search (see below)                       |
 | `R`              | Refresh all feeds                        |
 | `Q`              | Quit                                     |
+
+### Search
+
+Press **S**, type a word or phrase and press Enter. Every match is
+highlighted in yellow, and the current match is shown in red and underlined.
+The top bar shows the search text and the position, for example
+`Search "brasil" 3/17`.
+
+| Key                      | Action in search mode                         |
+| ------------------------ | --------------------------------------------- |
+| `Down` or `Right`        | Go to the next match (wraps to the first)     |
+| `Up` or `Left`           | Go to the previous match (wraps to the last)  |
+| `Enter`                  | Open the link of the current item             |
+| `N` / `P`                | Still scroll the list                         |
+| `Esc` or `Q`             | End the search and remove the highlights      |
+
+Press **S** again at any time to start a new search. If nothing matches, the
+previous search (if any) stays active.
 
 ## Files
 

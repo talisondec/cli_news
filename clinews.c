@@ -1,5 +1,5 @@
 /*
- * clinews - CLI NEWS: a tiny terminal RSS/Atom reader.
+ * clinews - CLI NEWS: a tiny terminal RSS/Atom reader with search.
  * ANSI C (C89) + POSIX. Needs only libc. Feeds are downloaded by an
  * external tool (curl, fetch, wget or ftp). Terminal handling uses plain
  * VT100/ANSI escape sequences, so no curses is required.
@@ -19,14 +19,6 @@
  * You should have received a copy of the GNU General Public License
  * along with this program; if not, see <https://www.gnu.org/licenses/>.
  */
-
-/*
- * clinews - CLI NEWS: a tiny terminal RSS/Atom reader.
- * ANSI C (C89) + POSIX. Needs only libc. Feeds are downloaded by an
- * external tool (curl, fetch, wget or ftp). Terminal handling uses plain
- * VT100/ANSI escape sequences, so no curses is required.
- */
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,6 +47,12 @@
 #define KEY_UP     1001
 #define KEY_DOWN   1002
 #define KEY_RESIZE 1003
+#define KEY_RIGHT  1004
+#define KEY_LEFT   1005
+
+#define NO_MATCH   ((size_t)-1)
+#define HIT_ATTR   "\033[0;30;43m"       /* search match: black on yellow */
+#define CUR_ATTR   "\033[0;1;4;37;41m"   /* current match: bold white on red */
 
 #ifdef _POSIX_VDISABLE
 #define NOCHAR _POSIX_VDISABLE
@@ -70,6 +68,7 @@ struct Item { char *title; char *link; };
 struct List { struct Item *v; size_t n, cap; };
 struct Buf  { char *p; size_t len, cap; };
 struct Out  { char *p; size_t n, sz; };
+struct Hit  { int d, f, k; };         /* item (display index), field, nth */
 
 static struct List all;               /* every known item, oldest first */
 static char **feeds;
@@ -85,6 +84,11 @@ static int   fetch_argc;
 static int  sel, top;                 /* selected / first visible item */
 static int  last_rows, last_cols;     /* size seen by the last redraw  */
 static char status_msg[256];
+
+static char   query[256];             /* current search text            */
+static size_t qlen;                   /* its length in bytes            */
+static int    searching;              /* search mode on/off             */
+static struct Hit hit;                /* the match the cursor is on     */
 static char obuf[65536];              /* stdout buffer: one write/redraw */
 
 static struct termios orig_tio;
@@ -876,6 +880,8 @@ static int read_key(void)
     }
     if (d == 'A') return KEY_UP;
     if (d == 'B') return KEY_DOWN;
+    if (d == 'C') return KEY_RIGHT;
+    if (d == 'D') return KEY_LEFT;
     return KEY_NONE;
 }
 
@@ -939,6 +945,96 @@ static void host_of(const char *url, char *out, size_t outsz)
     out[i] = '\0';
 }
 
+/* Byte length of the first n characters of s. */
+static size_t chars_len(const char *s, int n)
+{
+    size_t i = 0;
+    for (; s[i]; i++) {
+        if (((unsigned char)s[i] & 0xC0) != 0x80) {
+            if (n <= 0) break;
+            n--;
+        }
+    }
+    return i;
+}
+
+/*
+ * Lower-case one byte for matching. ASCII letters fold as usual; common
+ * 2-byte UTF-8 accented Latin letters fold to their lower-case form
+ * (C3 80..9E -> C3 A0..BE, plus Latin Extended-A pairs in C4/C5) so that
+ * "ação" finds "AÇÃO". 'prev' is the byte before c.
+ */
+static int fold(int prev, int c)
+{
+    if (prev == 0xC3 && c >= 0x80 && c <= 0x9E && c != 0x97) return c + 0x20;
+    if (prev == 0xC4 && c >= 0x80 && c <= 0xAE && (c & 1) == 0) return c + 1;
+    if (prev == 0xC5 && c >= 0x8A && c <= 0xB6 && (c & 1) == 0) return c + 1;
+    if (prev == 0xC5 && c == 0xB9) return 0xBA;
+    if (prev == 0xC5 && c == 0xBB) return 0xBC;
+    if (prev == 0xC5 && c == 0xBD) return 0xBE;
+    return tolower(c);
+}
+
+/*
+ * Next occurrence of the search text in s at or after byte offset 'from'
+ * (case-insensitive), or NO_MATCH. Matches never start in the middle of a
+ * UTF-8 character; callers continue from match + qlen, so matches never
+ * overlap.
+ */
+static size_t find_match(const char *s, size_t from)
+{
+    size_t i, j;
+
+    if (!searching || qlen == 0) return NO_MATCH;
+    for (i = from; s[i]; i++) {
+        if (((unsigned char)s[i] & 0xC0) == 0x80) continue;
+        for (j = 0; j < qlen; j++)
+            if (fold(j ? (unsigned char)s[i + j - 1] : 0,
+                     (unsigned char)s[i + j]) !=
+                fold(j ? (unsigned char)query[j - 1] : 0,
+                     (unsigned char)query[j]))
+                break;
+        if (j == qlen) return i;
+    }
+    return NO_MATCH;
+}
+
+/*
+ * Print bytes [a,b) of s, painting search matches. Occurrence number curk
+ * is drawn as the current match (-1: none). 'base' restores the line's
+ * normal attributes after each match.
+ */
+static void put_hl(const char *s, size_t a, size_t b, int curk,
+                   const char *base)
+{
+    size_t m, i = a, e;
+    int k = 0;
+
+    m = find_match(s, 0);
+    while (m != NO_MATCH && m + qlen <= a) {      /* skip earlier matches */
+        k++;
+        m = find_match(s, m + qlen);
+    }
+    while (i < b) {
+        if (m != NO_MATCH && i >= m) {             /* inside a match */
+            e = m + qlen;
+            if (e > b) e = b;
+            fputs(k == curk ? CUR_ATTR : HIT_ATTR, stdout);
+            fwrite(s + i, 1, e - i, stdout);
+            fputs(base, stdout);
+            i = e;
+            if (i >= m + qlen) {
+                k++;
+                m = find_match(s, m + qlen);
+            }
+        } else {
+            e = (m == NO_MATCH || m > b) ? b : m;
+            fwrite(s + i, 1, e - i, stdout);
+            i = e;
+        }
+    }
+}
+
 /*
  * Length in bytes of the next wrapped line of s (at most width characters).
  * *skip receives how many bytes to advance to reach the following line.
@@ -984,28 +1080,30 @@ static int wrap_lines(const char *s, int width, int maxl)
 /*
  * Print s wrapped over up to maxl lines starting at (row, col). Only an
  * overflowing last line is cut with "...". Lines below maxrow are skipped.
+ * Search matches are painted; see put_hl for curk and base.
  */
 static void put_wrapped(const char *s, int width, int maxl, int row,
-                        int col, int maxrow)
+                        int col, int maxrow, int curk, const char *base)
 {
     int nl = wrap_lines(s, width, maxl), l;
-    size_t len, sk;
+    size_t len, sk, off = 0;
 
     if (width < 1) width = 1;
     for (l = 0; l < nl && row + l <= maxrow; l++) {
         mv(row + l, col);
         if (l == nl - 1) {                 /* last line: cut if too long */
-            if (u8len(s) > width) {
-                put_n(s, width - 3);
+            if (u8len(s + off) > width) {
+                put_hl(s, off, off + chars_len(s + off, width - 3), curk,
+                       base);
                 fputs("...", stdout);
             } else {
-                fputs(s, stdout);
+                put_hl(s, off, off + strlen(s + off), curk, base);
             }
             break;
         }
-        len = line_len(s, width, &sk);
-        fwrite(s, 1, len, stdout);
-        s += sk;
+        len = line_len(s + off, width, &sk);
+        put_hl(s, off, off + len, curk, base);
+        off += sk;
     }
 }
 
@@ -1060,13 +1158,146 @@ static void fix_view(void)
     while (top < sel && last_visible(top, rows, cols) < sel) top++;
 }
 
+/* Text of field f (0 title, 1 site, 2 link) of display item d. */
+static const char *field_text(int d, int f, char *hb, size_t hbsz)
+{
+    int idx = (int)all.n - 1 - d;
+
+    if (f == 0) return all.v[idx].title;
+    if (f == 2) return all.v[idx].link;
+    host_of(all.v[idx].link, hb, hbsz);
+    return hb;
+}
+
+static int count_field(const char *s)
+{
+    int c = 0;
+    size_t m = find_match(s, 0);
+
+    while (m != NO_MATCH) {
+        c++;
+        m = find_match(s, m + qlen);
+    }
+    return c;
+}
+
+/* First match at or after field slot 'start' (slot = item * 3 + field). */
+static int hit_from(struct Hit *h, size_t start)
+{
+    char hb[256];
+    size_t slots = all.n * 3, s, t;
+
+    if (slots == 0) return 0;
+    for (s = 0; s < slots; s++) {
+        t = (start + s) % slots;
+        if (count_field(field_text((int)(t / 3), (int)(t % 3), hb,
+                                   sizeof hb)) > 0) {
+            h->d = (int)(t / 3);
+            h->f = (int)(t % 3);
+            h->k = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Next match, wrapping from the last one to the first. */
+static int hit_next(struct Hit *h)
+{
+    char hb[256];
+    size_t n = all.n, slots = n * 3, slot, s, t;
+    int c;
+
+    if (n == 0) return 0;
+    if (h->d < 0 || (size_t)h->d >= n) return hit_from(h, 0);
+    c = count_field(field_text(h->d, h->f, hb, sizeof hb));
+    if (h->k + 1 < c) { h->k++; return 1; }
+    slot = (size_t)h->d * 3 + (size_t)h->f;
+    for (s = 1; s <= slots; s++) {
+        t = (slot + s) % slots;
+        c = count_field(field_text((int)(t / 3), (int)(t % 3), hb,
+                                   sizeof hb));
+        if (c > 0) {
+            h->d = (int)(t / 3);
+            h->f = (int)(t % 3);
+            h->k = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Previous match, wrapping from the first one to the last. */
+static int hit_prev(struct Hit *h)
+{
+    char hb[256];
+    size_t n = all.n, slots = n * 3, slot, s, t;
+    int c;
+
+    if (n == 0) return 0;
+    if (h->d < 0 || (size_t)h->d >= n) return hit_from(h, 0);
+    if (h->k > 0) { h->k--; return 1; }
+    slot = (size_t)h->d * 3 + (size_t)h->f;
+    for (s = 1; s <= slots; s++) {
+        t = (slot + slots - (s % slots)) % slots;
+        c = count_field(field_text((int)(t / 3), (int)(t % 3), hb,
+                                   sizeof hb));
+        if (c > 0) {
+            h->d = (int)(t / 3);
+            h->f = (int)(t % 3);
+            h->k = c - 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Position of the current match and the total number of matches. */
+static void hit_stats(int *pos, int *total)
+{
+    char hb[256];
+    int n = (int)all.n, d, f, c, t = 0, p = 0;
+
+    for (d = 0; d < n; d++) {
+        for (f = 0; f < 3; f++) {
+            c = count_field(field_text(d, f, hb, sizeof hb));
+            if (d == hit.d && f == hit.f) p = t + hit.k + 1;
+            t += c;
+        }
+    }
+    *pos = p;
+    *total = t;
+}
+
+/* Occurrence to paint as "current" in field f of display item d, or -1. */
+static int cur_k(int d, int f)
+{
+    return (searching && hit.d == d && hit.f == f) ? hit.k : -1;
+}
+
+/* Copy at most max bytes of src, never splitting a UTF-8 character. */
+static void copy_cut(char *dst, const char *src, size_t max)
+{
+    size_t n = strlen(src);
+
+    if (n > max) {
+        n = max;
+        while (n > 0 && ((unsigned char)src[n] & 0xC0) == 0x80) n--;
+    }
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
 static void draw(void)
 {
     static const char help[] =
-        " N/P scroll | Up/Down select | Enter open | F add feed"
+        " N/P scroll | Up/Dn select | Enter open | F add | S search"
         " | R refresh | Q quit";
-    int rows, cols, n, d, r, idx, h, tl, w;
-    char hdr[128], host[256];
+    static const char shelp[] =
+        " Down/Right next | Up/Left prev | Enter open | Esc/Q ends search";
+    int rows, cols, n, d, r, idx, h, tl, w, hp = 0, ht = 0;
+    char hdr[192], host[256], qshow[64];
+    const char *msg;
 
     get_size(&rows, &cols);
     last_rows = rows;
@@ -1077,6 +1308,11 @@ static void draw(void)
 
     sprintf(hdr, " CLI NEWS %s | %d items | %d feeds", VERSION, n,
             (int)nfeeds);
+    if (searching) {
+        hit_stats(&hp, &ht);
+        copy_cut(qshow, query, 24);
+        sprintf(hdr + strlen(hdr), " | Search \"%s\" %d/%d", qshow, hp, ht);
+    }
     fputs("\033[7m", stdout);
     w = put_fit(hdr, cols - 1);
     pad(cols - 1 - w);
@@ -1099,26 +1335,30 @@ static void draw(void)
         mv(r, 1);
         fputs(d == sel ? "> " : "  ", stdout);
         put_wrapped(all.v[idx].title, cols - 3, TITLE_LINES, r, 3,
-                    rows - 1);
+                    rows - 1, cur_k(d, 0),
+                    d == sel ? "\033[0m\033[7m" : "\033[0m\033[1m");
         fputs("\033[0m", stdout);
 
         if (r + tl <= rows - 1) {
             mv(r + tl, 1);
             fputs("   Site: ", stdout);
-            put_fit(host, cols - 10);
+            put_wrapped(host, cols - 10, 1, r + tl, 10, rows - 1,
+                        cur_k(d, 1), "\033[0m");
         }
         if (r + tl + 1 <= rows - 1) {
             mv(r + tl + 1, 1);
             fputs("   Link: ", stdout);
             put_wrapped(all.v[idx].link, cols - 10, LINK_LINES,
-                        r + tl + 1, 10, rows - 1);
+                        r + tl + 1, 10, rows - 1, cur_k(d, 2), "\033[0m");
         }
         r += h;
     }
 
+    if (status_msg[0]) msg = status_msg;
+    else msg = searching ? shelp : help;
     mv(rows, 1);
     fputs("\033[7m", stdout);
-    w = put_fit(status_msg[0] ? status_msg : help, cols - 1);
+    w = put_fit(msg, cols - 1);
     pad(cols - 1 - w);
     fputs("\033[0m", stdout);
     fflush(stdout);
@@ -1372,6 +1612,61 @@ static void add_feed_ui(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* Search                                                             */
+/* ------------------------------------------------------------------ */
+
+static void search_end(void)
+{
+    searching = 0;
+    qlen = 0;
+    query[0] = '\0';
+    set_msg("Search ended.");
+}
+
+/* After the list changed (refresh, new feed): move to a valid match. */
+static void search_anchor(void)
+{
+    size_t start = (sel >= 0 && (size_t)sel < all.n) ? (size_t)sel * 3 : 0;
+
+    if (!hit_from(&hit, start))
+        search_end();
+    else
+        sel = hit.d;
+}
+
+static void search_ui(void)
+{
+    char in[256], oldq[256], shown[64], *t;
+    size_t oldlen, start;
+    int olds;
+    struct Hit oldh;
+
+    if (!prompt_line("Search (Esc cancels): ", in, sizeof in)) return;
+    t = trim(in);
+    if (*t == '\0') return;
+
+    strcpy(oldq, query);                    /* keep the old search if the */
+    oldlen = qlen;                          /* new one finds nothing      */
+    olds = searching;
+    oldh = hit;
+
+    strcpy(query, t);
+    qlen = strlen(query);
+    searching = 1;
+    start = (sel >= 0 && (size_t)sel < all.n) ? (size_t)sel * 3 : 0;
+    if (!hit_from(&hit, start)) {
+        strcpy(query, oldq);
+        qlen = oldlen;
+        searching = olds;
+        hit = oldh;
+        copy_cut(shown, t, 60);
+        sprintf(status_msg, "No match for \"%s\"", shown);
+        return;
+    }
+    sel = hit.d;
+}
+
+/* ------------------------------------------------------------------ */
 /* Opening links                                                      */
 /* ------------------------------------------------------------------ */
 
@@ -1472,8 +1767,15 @@ int main(void)
         get_size(&rows, &cols);
 
         switch (k) {
-        case 'q': case 'Q': case KEY_EOF:
+        case 'q': case 'Q':                     /* ends search, or quits */
+            if (searching) search_end();
+            else running = 0;
+            break;
+        case KEY_EOF:
             running = 0;
+            break;
+        case 27:                                /* Esc ends a search */
+            if (searching) search_end();
             break;
         case 'n': case 'N': case 14:            /* N or Ctrl-N */
             if (top < max_top(rows, cols)) top++;
@@ -1484,11 +1786,22 @@ int main(void)
             lv = last_visible(top, rows, cols);
             if (sel > lv) sel = lv;
             break;
-        case KEY_DOWN:
-            if (sel < n - 1) sel++;
+        case KEY_DOWN: case KEY_RIGHT:
+            if (searching) {
+                if (hit_next(&hit)) sel = hit.d;
+            } else if (k == KEY_DOWN && sel < n - 1) {
+                sel++;
+            }
             break;
-        case KEY_UP:
-            if (sel > 0) sel--;
+        case KEY_UP: case KEY_LEFT:
+            if (searching) {
+                if (hit_prev(&hit)) sel = hit.d;
+            } else if (k == KEY_UP && sel > 0) {
+                sel--;
+            }
+            break;
+        case 's': case 'S':
+            search_ui();
             break;
         case '\n': case '\r':
             if (n > 0) {
@@ -1498,9 +1811,11 @@ int main(void)
             break;
         case 'f': case 'F':
             add_feed_ui();
+            if (searching) search_anchor();
             break;
         case 'r': case 'R':
             refresh_all();
+            if (searching) search_anchor();
             break;
         default:
             break;
