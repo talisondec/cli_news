@@ -34,7 +34,7 @@
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 
-#define VERSION     "0.2"
+#define VERSION     "0.5"
 #define MAX_FEED    (8UL * 1024UL * 1024UL)
 #define TITLE_MAX   512
 #define LINK_MAX    2048
