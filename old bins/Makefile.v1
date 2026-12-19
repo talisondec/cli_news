@@ -1,0 +1,23 @@
+CC      = cc
+CFLAGS  = -ansi -pedantic -Wall -Wextra -O2
+DEFS    = -D_POSIX_C_SOURCE=200809L
+PREFIX  = /usr/local
+BIN     = clinews
+
+all: $(BIN)
+
+$(BIN): clinews.c
+	$(CC) $(CFLAGS) $(DEFS) -o $(BIN) clinews.c
+
+install: $(BIN)
+	mkdir -p $(DESTDIR)$(PREFIX)/bin
+	cp $(BIN) $(DESTDIR)$(PREFIX)/bin/$(BIN)
+	chmod 755 $(DESTDIR)$(PREFIX)/bin/$(BIN)
+
+uninstall:
+	rm -f $(DESTDIR)$(PREFIX)/bin/$(BIN)
+
+clean:
+	rm -f $(BIN)
+
+.PHONY: all install uninstall clean

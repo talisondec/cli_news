@@ -1,0 +1,1282 @@
+/*
+ * clinews - CLI NEWS: a tiny terminal RSS/Atom reader.
+ * ANSI C (C89) + POSIX. Needs only libc. Feeds are downloaded by an
+ * external tool (curl, fetch, wget or ftp). Terminal handling uses plain
+ * VT100/ANSI escape sequences, so no curses is required.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <errno.h>
+#include <signal.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <termios.h>
+#include <sys/types.h>
+#include <sys/time.h>
+#include <sys/select.h>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
+
+#define VERSION   "0.1"
+#define MAX_FEED  (8UL * 1024UL * 1024UL)
+#define TITLE_MAX 512
+#define LINK_MAX  2048
+#define PBUF      1024
+
+#define KEY_EOF    (-1)
+#define KEY_NONE   1000
+#define KEY_UP     1001
+#define KEY_DOWN   1002
+#define KEY_RESIZE 1003
+
+#ifdef _POSIX_VDISABLE
+#define NOCHAR _POSIX_VDISABLE
+#else
+#define NOCHAR 0
+#endif
+
+/* ------------------------------------------------------------------ */
+/* Data types and globals                                             */
+/* ------------------------------------------------------------------ */
+
+struct Item { char *title; char *link; };
+struct List { struct Item *v; size_t n, cap; };
+struct Buf  { char *p; size_t len, cap; };
+struct Out  { char *p; size_t n, sz; };
+
+static struct List all;               /* every known item, oldest first */
+static char **feeds;
+static size_t nfeeds, capfeeds;
+
+static char cache_path[PBUF], feeds_path[PBUF], config_path[PBUF];
+static char cfg_browser[256], cfg_fetch[256];
+static int  cfg_term = -1;            /* -1 auto, 0 no, 1 yes */
+
+static char *fetch_argv[24];
+static int   fetch_argc;
+
+static int  sel, top;                 /* selected row / first visible row */
+static char status_msg[256];
+
+static struct termios orig_tio;
+static volatile sig_atomic_t raw_on = 0;
+static volatile sig_atomic_t got_sig = 0;
+
+struct Tool { const char *name; char *args[10]; };
+static struct Tool tools[] = {
+    { "curl",  { "curl", "-fsSL", "--max-time", "30", "-A",
+                 "clinews/" VERSION, NULL } },
+    { "fetch", { "fetch", "-q", "-T", "30", "-o", "-", NULL } },
+    { "wget",  { "wget", "-q", "-T", "30", "-O", "-", NULL } },
+    { "ftp",   { "ftp", "-V", "-o", "-", NULL } }
+};
+
+static const char *const browsers[] = {
+    "w3m", "lynx", "links", "elinks", "xdg-open",
+    "firefox", "chromium", "chromium-browser", NULL
+};
+
+static void term_restore(void);
+
+/* ------------------------------------------------------------------ */
+/* Small helpers                                                      */
+/* ------------------------------------------------------------------ */
+
+static void *xrealloc(void *p, size_t n)
+{
+    p = realloc(p, n);
+    if (!p) {
+        term_restore();
+        fputs("clinews: out of memory\n", stderr);
+        exit(1);
+    }
+    return p;
+}
+
+static char *dupstr(const char *s)
+{
+    size_t n = strlen(s) + 1;
+    char *d = xrealloc(NULL, n);
+    memcpy(d, s, n);
+    return d;
+}
+
+static void set_msg(const char *s)
+{
+    strncpy(status_msg, s, sizeof status_msg - 1);
+    status_msg[sizeof status_msg - 1] = '\0';
+}
+
+static char *trim(char *s)
+{
+    char *e;
+    while (isspace((unsigned char)*s)) s++;
+    e = s + strlen(s);
+    while (e > s && isspace((unsigned char)e[-1])) *--e = '\0';
+    return s;
+}
+
+static int is_http(const char *s)
+{
+    return strncmp(s, "http://", 7) == 0 || strncmp(s, "https://", 8) == 0;
+}
+
+static int split_words(char *s, char **argv, int max)
+{
+    int n = 0;
+    while (*s && n < max) {
+        while (isspace((unsigned char)*s)) s++;
+        if (!*s) break;
+        argv[n++] = s;
+        while (*s && !isspace((unsigned char)*s)) s++;
+        if (*s) *s++ = '\0';
+    }
+    return n;
+}
+
+static int in_path(const char *name)
+{
+    const char *path, *p, *q;
+    char buf[PBUF];
+    size_t n;
+
+    if (strchr(name, '/')) return access(name, X_OK) == 0;
+    path = getenv("PATH");
+    if (!path) path = "/usr/bin:/bin";
+    p = path;
+    for (;;) {
+        q = strchr(p, ':');
+        n = q ? (size_t)(q - p) : strlen(p);
+        if (n > 0 && n + strlen(name) + 2 < sizeof buf) {
+            memcpy(buf, p, n);
+            buf[n] = '/';
+            strcpy(buf + n + 1, name);
+            if (access(buf, X_OK) == 0) return 1;
+        }
+        if (!q) break;
+        p = q + 1;
+    }
+    return 0;
+}
+
+static void make_path(char *out, const char *name)
+{
+    const char *home = getenv("HOME");
+    if (home && *home && strlen(home) + strlen(name) + 2 < PBUF) {
+        strcpy(out, home);
+        strcat(out, "/");
+        strcat(out, name);
+    } else {
+        strcpy(out, name);
+    }
+}
+
+/* Append one line to a file, making sure the previous line was terminated. */
+static int append_line(const char *path, const char *line)
+{
+    FILE *f = fopen(path, "a+");
+    int c;
+    if (!f) return -1;
+    if (fseek(f, 0L, SEEK_END) == 0 && ftell(f) > 0L) {
+        if (fseek(f, -1L, SEEK_END) == 0) {
+            c = getc(f);
+            fseek(f, 0L, SEEK_END);
+            if (c != '\n') putc('\n', f);
+        }
+    }
+    fprintf(f, "%s\n", line);
+    return fclose(f) == 0 ? 0 : -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Lists and buffers                                                  */
+/* ------------------------------------------------------------------ */
+
+static void list_push(struct List *l, const char *title, const char *link)
+{
+    if (l->n == l->cap) {
+        l->cap = l->cap ? l->cap * 2 : 64;
+        l->v = xrealloc(l->v, l->cap * sizeof *l->v);
+    }
+    l->v[l->n].title = dupstr(title);
+    l->v[l->n].link = dupstr(link);
+    l->n++;
+}
+
+static void list_free(struct List *l)
+{
+    size_t i;
+    for (i = 0; i < l->n; i++) {
+        free(l->v[i].title);
+        free(l->v[i].link);
+    }
+    free(l->v);
+    l->v = NULL;
+    l->n = l->cap = 0;
+}
+
+static int item_exists(const char *link)
+{
+    size_t i;
+    for (i = 0; i < all.n; i++)
+        if (strcmp(all.v[i].link, link) == 0) return 1;
+    return 0;
+}
+
+static void feed_add(const char *u)
+{
+    if (nfeeds == capfeeds) {
+        capfeeds = capfeeds ? capfeeds * 2 : 8;
+        feeds = xrealloc(feeds, capfeeds * sizeof *feeds);
+    }
+    feeds[nfeeds++] = dupstr(u);
+}
+
+static int feed_exists(const char *u)
+{
+    size_t i;
+    for (i = 0; i < nfeeds; i++)
+        if (strcmp(feeds[i], u) == 0) return 1;
+    return 0;
+}
+
+static void buf_add(struct Buf *b, const char *s, size_t n)
+{
+    if (b->len + n + 1 > b->cap) {
+        size_t nc = b->cap ? b->cap : 16384;
+        while (nc < b->len + n + 1) nc *= 2;
+        b->p = xrealloc(b->p, nc);
+        b->cap = nc;
+    }
+    memcpy(b->p + b->len, s, n);
+    b->len += n;
+    b->p[b->len] = '\0';
+}
+
+/* ------------------------------------------------------------------ */
+/* Text cleaning, entities, UTF-8                                     */
+/* ------------------------------------------------------------------ */
+
+static int ci_prefix(const char *s, const char *pre)
+{
+    while (*pre) {
+        if (tolower((unsigned char)*s) != tolower((unsigned char)*pre))
+            return 0;
+        s++;
+        pre++;
+    }
+    return 1;
+}
+
+/* Emit a char; control chars (incl. ESC) become spaces, spaces collapse. */
+static void out_ch(struct Out *o, int c)
+{
+    unsigned char u = (unsigned char)c;
+    if (u <= ' ' || u == 0x7f) {
+        if (o->n == 0 || o->p[o->n - 1] == ' ') return;
+        c = ' ';
+    }
+    if (o->n + 1 < o->sz) o->p[o->n++] = (char)c;
+}
+
+static int utf8_enc(unsigned long cp, char *o)
+{
+    if (cp >= 0xD800UL && cp <= 0xDFFFUL) return 0;
+    if (cp < 0x80UL) { o[0] = (char)cp; return 1; }
+    if (cp < 0x800UL) {
+        o[0] = (char)(0xC0 | (cp >> 6));
+        o[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000UL) {
+        o[0] = (char)(0xE0 | (cp >> 12));
+        o[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        o[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    if (cp < 0x110000UL) {
+        o[0] = (char)(0xF0 | (cp >> 18));
+        o[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        o[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        o[3] = (char)(0x80 | (cp & 0x3F));
+        return 4;
+    }
+    return 0;
+}
+
+/* s points at '&'. On success stores code point and consumed length. */
+static int decode_entity(const char *s, size_t n, unsigned long *cp,
+                         size_t *used)
+{
+    static const struct { const char *name; unsigned long cp; } tab[] = {
+        { "amp", 38 }, { "lt", 60 }, { "gt", 62 }, { "quot", 34 },
+        { "apos", 39 }, { "nbsp", 32 }, { "hellip", 0x2026UL },
+        { "ndash", 0x2013UL }, { "mdash", 0x2014UL },
+        { "lsquo", 0x2018UL }, { "rsquo", 0x2019UL },
+        { "ldquo", 0x201CUL }, { "rdquo", 0x201DUL }
+    };
+    size_t j, k, nl;
+    unsigned long v;
+    int base;
+
+    for (j = 1; j < n && j < 12 && s[j] != ';'; j++)
+        ; /* find the terminating ';' */
+    if (j >= n || j >= 12 || s[j] != ';' || j < 2) return 0;
+
+    if (s[1] == '#') {
+        k = 2;
+        base = 10;
+        if (s[k] == 'x' || s[k] == 'X') { base = 16; k++; }
+        if (k >= j) return 0;
+        v = 0;
+        for (; k < j; k++) {
+            int d;
+            if (!isxdigit((unsigned char)s[k])) return 0;
+            d = isdigit((unsigned char)s[k]) ? s[k] - '0'
+                : tolower((unsigned char)s[k]) - 'a' + 10;
+            if (d >= base) return 0;
+            v = v * (unsigned long)base + (unsigned long)d;
+        }
+        *cp = v;
+        *used = j + 1;
+        return 1;
+    }
+    for (k = 0; k < sizeof tab / sizeof tab[0]; k++) {
+        nl = strlen(tab[k].name);
+        if (nl == j - 1 && strncmp(s + 1, tab[k].name, nl) == 0) {
+            *cp = tab[k].cp;
+            *used = j + 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Decode entities and CDATA, strip control chars, collapse whitespace. */
+static void clean_text(const char *s, size_t n, char *dst, size_t dstsz)
+{
+    struct Out o;
+    size_t i = 0, used;
+    unsigned long cp;
+    char enc[4];
+    int k, j;
+
+    o.p = dst;
+    o.n = 0;
+    o.sz = dstsz;
+    while (i < n) {
+        if (i + 9 <= n && s[i] == '<' && strncmp(s + i, "<![CDATA[", 9) == 0) {
+            i += 9;
+            while (i + 3 <= n && strncmp(s + i, "]]>", 3) != 0)
+                out_ch(&o, s[i++]);
+            if (i + 3 <= n && strncmp(s + i, "]]>", 3) == 0) {
+                i += 3;
+            } else {
+                while (i < n) out_ch(&o, s[i++]);
+            }
+        } else if (s[i] == '&' && decode_entity(s + i, n - i, &cp, &used)) {
+            i += used;
+            if (cp < 0xA0UL) {
+                out_ch(&o, cp < 0x80UL ? (int)cp : ' ');
+            } else {
+                k = utf8_enc(cp, enc);
+                for (j = 0; j < k; j++) out_ch(&o, enc[j]);
+            }
+        } else {
+            out_ch(&o, s[i++]);
+        }
+    }
+    while (o.n > 0 && o.p[o.n - 1] == ' ') o.n--;
+    o.p[o.n] = '\0';
+}
+
+/* ------------------------------------------------------------------ */
+/* Forgiving RSS / Atom parser                                        */
+/* ------------------------------------------------------------------ */
+
+static const char *tag_end(const char *p)
+{
+    char q = 0;
+    for (p++; *p; p++) {
+        if (q) {
+            if (*p == q) q = 0;
+        } else if (*p == '"' || *p == '\'') {
+            q = *p;
+        } else if (*p == '>') {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+static int get_attr(const char *tag, const char *tend, const char *name,
+                    char *out, size_t outsz)
+{
+    size_t nl = strlen(name), i;
+    const char *p, *q;
+    char quote;
+
+    for (p = tag + 1; p < tend; p++) {
+        if (!isspace((unsigned char)p[-1]) || !ci_prefix(p, name)) continue;
+        q = p + nl;
+        while (q < tend && isspace((unsigned char)*q)) q++;
+        if (q >= tend || *q != '=') continue;
+        q++;
+        while (q < tend && isspace((unsigned char)*q)) q++;
+        if (q >= tend) return 0;
+        quote = 0;
+        if (*q == '"' || *q == '\'') quote = *q++;
+        i = 0;
+        while (q < tend &&
+               (quote ? *q != quote : !isspace((unsigned char)*q))) {
+            if (i + 1 < outsz) out[i++] = *q;
+            q++;
+        }
+        out[i] = '\0';
+        return 1;
+    }
+    return 0;
+}
+
+static const char *find_close(const char *p, const char *name)
+{
+    size_t nl = strlen(name);
+    while ((p = strstr(p, "</")) != NULL) {
+        if (ci_prefix(p + 2, name) &&
+            (p[2 + nl] == '>' || isspace((unsigned char)p[2 + nl])))
+            return p;
+        p += 2;
+    }
+    return NULL;
+}
+
+static int name_is(const char *name, size_t nl, const char *lit)
+{
+    return strlen(lit) == nl && ci_prefix(name, lit);
+}
+
+static void parse_feed(const char *xml, struct List *out)
+{
+    const char *p = xml, *q, *tag, *te, *name, *close;
+    size_t nl;
+    int closing, selfc, in_item = 0;
+    char title[TITLE_MAX], link[LINK_MAX], tmp[LINK_MAX], rel[32];
+
+    title[0] = link[0] = '\0';
+    while ((p = strchr(p, '<')) != NULL) {
+        if (strncmp(p, "<!--", 4) == 0) {
+            q = strstr(p + 4, "-->");
+            if (!q) break;
+            p = q + 3;
+            continue;
+        }
+        if (strncmp(p, "<![CDATA[", 9) == 0) {
+            q = strstr(p + 9, "]]>");
+            if (!q) break;
+            p = q + 3;
+            continue;
+        }
+        if (p[1] == '?' || p[1] == '!') {
+            q = strchr(p, '>');
+            if (!q) break;
+            p = q + 1;
+            continue;
+        }
+        tag = p;
+        te = tag_end(tag);
+        if (!te) break;
+        closing = (tag[1] == '/');
+        name = tag + 1 + closing;
+        nl = 0;
+        while (name[nl] && !isspace((unsigned char)name[nl]) &&
+               name[nl] != '>' && name[nl] != '/')
+            nl++;
+        selfc = (te[-1] == '/');
+        p = te + 1;
+
+        if (name_is(name, nl, "item") || name_is(name, nl, "entry")) {
+            if (closing) {
+                if (in_item && link[0] && is_http(link))
+                    list_push(out, title[0] ? title : link, link);
+                in_item = 0;
+            } else if (!selfc) {
+                in_item = 1;
+                title[0] = link[0] = '\0';
+            }
+        } else if (in_item && !closing && !selfc &&
+                   name_is(name, nl, "source")) {
+            close = find_close(p, "source");   /* skip nested feed info */
+            if (close) p = close;
+        } else if (in_item && !closing && !selfc &&
+                   name_is(name, nl, "title")) {
+            close = find_close(p, "title");
+            if (!close) break;
+            clean_text(p, (size_t)(close - p), title, sizeof title);
+            p = close;
+        } else if (in_item && !closing && name_is(name, nl, "link")) {
+            if (get_attr(tag, te, "href", tmp, sizeof tmp)) {
+                /* Atom style: <link rel="alternate" href="..."/> */
+                if (!link[0] &&
+                    (!get_attr(tag, te, "rel", rel, sizeof rel) ||
+                     strcmp(rel, "alternate") == 0))
+                    clean_text(tmp, strlen(tmp), link, sizeof link);
+            } else if (!selfc) {
+                /* RSS style: <link>http://...</link> */
+                close = find_close(p, "link");
+                if (!close) break;
+                clean_text(p, (size_t)(close - p), link, sizeof link);
+                p = close;
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Child processes: download feeds, launch browsers                   */
+/* ------------------------------------------------------------------ */
+
+static int run_capture(char **argv, struct Buf *b)
+{
+    int fd[2], st, dn, ok = 1;
+    pid_t pid;
+    char tmp[8192];
+    ssize_t r;
+
+    if (pipe(fd) < 0) return -1;
+    pid = fork();
+    if (pid < 0) {
+        close(fd[0]);
+        close(fd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(fd[0]);
+        dup2(fd[1], STDOUT_FILENO);
+        if (fd[1] != STDOUT_FILENO) close(fd[1]);
+        dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) close(dn);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(fd[1]);
+    for (;;) {
+        r = read(fd[0], tmp, sizeof tmp);
+        if (r == 0) break;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            ok = 0;
+            break;
+        }
+        if (b->len + (size_t)r > MAX_FEED) { ok = 0; break; }
+        buf_add(b, tmp, (size_t)r);
+    }
+    close(fd[0]);
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+        ;
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) ok = 0;
+    return ok ? 0 : -1;
+}
+
+static int run_foreground(char **argv)
+{
+    pid_t pid;
+    int st;
+    void (*old)(int);
+
+    old = signal(SIGINT, SIG_IGN);
+    pid = fork();
+    if (pid < 0) {
+        signal(SIGINT, old);
+        return -1;
+    }
+    if (pid == 0) {
+        signal(SIGINT, SIG_DFL);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+        ;
+    signal(SIGINT, old);
+    return 0;
+}
+
+/* Double fork so the GUI browser is detached and leaves no zombie. */
+static int run_detached(char **argv)
+{
+    pid_t pid, pid2;
+    int st, dn;
+
+    pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        pid2 = fork();
+        if (pid2 != 0) _exit(pid2 < 0 ? 1 : 0);
+        setsid();
+        dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, 0);
+            dup2(dn, 1);
+            dup2(dn, 2);
+            if (dn > 2) close(dn);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+        ;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Terminal handling                                                  */
+/* ------------------------------------------------------------------ */
+
+static void term_restore(void)
+{
+    static const char seq[] = "\033[0m\033[?25h\033[?1049l";
+    ssize_t w;
+    if (!raw_on) return;
+    raw_on = 0;
+    w = write(STDOUT_FILENO, seq, sizeof seq - 1);
+    (void)w;
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_tio);
+}
+
+static void term_raw(void)
+{
+    struct termios t;
+    if (tcgetattr(STDIN_FILENO, &orig_tio) < 0) return;
+    t = orig_tio;
+    t.c_iflag &= ~(tcflag_t)IXON;
+    t.c_lflag &= ~(tcflag_t)(ICANON | ECHO | IEXTEN);
+#ifdef VSUSP
+    t.c_cc[VSUSP] = NOCHAR;     /* Ctrl-Z would leave the tty in raw mode */
+#endif
+    t.c_cc[VMIN] = 1;
+    t.c_cc[VTIME] = 0;
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &t);
+    fputs("\033[?1049h\033[?25l", stdout);
+    fflush(stdout);
+    raw_on = 1;
+}
+
+static void on_term(int sig)
+{
+    (void)sig;
+    got_sig = 1;
+}
+
+#ifdef SIGWINCH
+static void on_winch(int sig)
+{
+    (void)sig;   /* only purpose: interrupt read() so we redraw */
+}
+#endif
+
+static void install_signals(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sa.sa_handler = on_term;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+    sigaction(SIGQUIT, &sa, NULL);
+#ifdef SIGWINCH
+    sa.sa_handler = on_winch;
+    sa.sa_flags = 0;
+    sigaction(SIGWINCH, &sa, NULL);
+#endif
+}
+
+static void get_size(int *rows, int *cols)
+{
+    const char *e;
+    *rows = 24;
+    *cols = 80;
+#ifdef TIOCGWINSZ
+    {
+        struct winsize ws;
+        if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 &&
+            ws.ws_row > 0 && ws.ws_col > 0) {
+            *rows = ws.ws_row;
+            *cols = ws.ws_col;
+        } else {
+            goto env;
+        }
+    }
+    goto done;
+env:
+#endif
+    e = getenv("LINES");
+    if (e && atoi(e) > 0) *rows = atoi(e);
+    e = getenv("COLUMNS");
+    if (e && atoi(e) > 0) *cols = atoi(e);
+#ifdef TIOCGWINSZ
+done:
+#endif
+    if (*rows < 5) *rows = 5;
+    if (*cols < 20) *cols = 20;
+}
+
+static int byte_ready(void)
+{
+    fd_set fds;
+    struct timeval tv;
+    FD_ZERO(&fds);
+    FD_SET(STDIN_FILENO, &fds);
+    tv.tv_sec = 0;
+    tv.tv_usec = 120000;
+    return select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv) > 0;
+}
+
+static int read_key(void)
+{
+    unsigned char c, d;
+    ssize_t r;
+
+    if (got_sig) return KEY_EOF;
+    r = read(STDIN_FILENO, &c, 1);
+    if (got_sig) return KEY_EOF;
+    if (r < 0) return (errno == EINTR) ? KEY_RESIZE : KEY_EOF;
+    if (r == 0) return KEY_EOF;
+    if (c != 27) return c;
+    if (!byte_ready()) return 27;                 /* lone ESC */
+    if (read(STDIN_FILENO, &d, 1) != 1) return KEY_NONE;
+    if (d != '[' && d != 'O') return KEY_NONE;
+    for (;;) {
+        if (!byte_ready() || read(STDIN_FILENO, &d, 1) != 1)
+            return KEY_NONE;
+        if (d >= 0x40 && d <= 0x7e) break;
+    }
+    if (d == 'A') return KEY_UP;
+    if (d == 'B') return KEY_DOWN;
+    return KEY_NONE;
+}
+
+/* ------------------------------------------------------------------ */
+/* Drawing                                                            */
+/* ------------------------------------------------------------------ */
+
+static int u8len(const char *s)
+{
+    int n = 0;
+    for (; *s; s++)
+        if (((unsigned char)*s & 0xC0) != 0x80) n++;
+    return n;
+}
+
+/* Print s truncated to width columns; returns columns used. */
+static int put_fit(const char *s, int width)
+{
+    int n = u8len(s), cnt = 0, limit, cut = n > width;
+
+    if (width < 1) return 0;
+    limit = cut ? width - 3 : width;
+    if (limit < 0) limit = 0;
+    while (*s) {
+        if (((unsigned char)*s & 0xC0) != 0x80) {
+            if (cnt == limit) break;
+            cnt++;
+        }
+        putchar(*s);
+        s++;
+    }
+    if (cut) {
+        fputs("...", stdout);
+        cnt += 3;
+    }
+    return cnt;
+}
+
+static void pad(int n)
+{
+    while (n-- > 0) putchar(' ');
+}
+
+static void mv(int r, int c)
+{
+    printf("\033[%d;%dH", r, c);
+}
+
+static void host_of(const char *url, char *out, size_t outsz)
+{
+    const char *s = strstr(url, "://");
+    size_t i = 0;
+    s = s ? s + 3 : url;
+    while (*s && *s != '/' && *s != '?' && *s != '#' && i + 1 < outsz)
+        out[i++] = *s++;
+    out[i] = '\0';
+}
+
+static int page_rows(int rows)
+{
+    int k = (rows - 1) / 4;       /* 3 lines per item + 1 blank line */
+    return k < 1 ? 1 : k;
+}
+
+static int page_now(void)
+{
+    int r, c;
+    get_size(&r, &c);
+    return page_rows(r);
+}
+
+static void fix_view(void)
+{
+    int n = (int)all.n, pp = page_now(), maxtop;
+
+    if (n == 0) { sel = top = 0; return; }
+    if (sel >= n) sel = n - 1;
+    if (sel < 0) sel = 0;
+    maxtop = n - pp;
+    if (maxtop < 0) maxtop = 0;
+    if (top > maxtop) top = maxtop;
+    if (top < 0) top = 0;
+    if (sel < top) top = sel;
+    if (sel >= top + pp) top = sel - pp + 1;
+}
+
+static void draw(void)
+{
+    static const char help[] =
+        " N/P scroll | Up/Down select | Enter open | F add feed"
+        " | R refresh | Q quit";
+    int rows, cols, pp, n, d, r, idx, w;
+    char hdr[128], host[256];
+
+    get_size(&rows, &cols);
+    pp = page_rows(rows);
+    n = (int)all.n;
+
+    fputs("\033[H\033[2J", stdout);
+
+    sprintf(hdr, " CLI NEWS %s | %d items | %d feeds", VERSION, n,
+            (int)nfeeds);
+    fputs("\033[7m", stdout);
+    w = put_fit(hdr, cols - 1);
+    pad(cols - 1 - w);
+    fputs("\033[0m", stdout);
+
+    if (n == 0) {
+        mv(3, 2);
+        fputs("No news yet. Press F to add a feed URL, or R to refresh.",
+              stdout);
+    }
+
+    r = 2;
+    for (d = top; d < n && d < top + pp; d++) {
+        idx = n - 1 - d;                    /* newest first */
+        host_of(all.v[idx].link, host, sizeof host);
+
+        mv(r, 1);
+        if (d == sel) fputs("\033[7m> ", stdout);
+        else fputs("\033[1m  ", stdout);
+        put_fit(all.v[idx].title, cols - 3);
+        fputs("\033[0m", stdout);
+
+        mv(r + 1, 1);
+        fputs("   Site: ", stdout);
+        put_fit(host, cols - 10);
+
+        mv(r + 2, 1);
+        fputs("   Link: ", stdout);
+        put_fit(all.v[idx].link, cols - 10);
+
+        r += 4;
+    }
+
+    mv(rows, 1);
+    fputs("\033[7m", stdout);
+    w = put_fit(status_msg[0] ? status_msg : help, cols - 1);
+    pad(cols - 1 - w);
+    fputs("\033[0m", stdout);
+    fflush(stdout);
+}
+
+/* Single-line input on the bottom row. Returns 1 on Enter, 0 on cancel. */
+static int prompt_line(const char *prompt, char *buf, size_t sz)
+{
+    size_t len = 0;
+    int rows, cols, k, avail;
+
+    buf[0] = '\0';
+    for (;;) {
+        get_size(&rows, &cols);
+        mv(rows, 1);
+        fputs("\033[0m\033[2K", stdout);
+        fputs(prompt, stdout);
+        avail = cols - u8len(prompt) - 2;
+        if (avail < 1) avail = 1;
+        fputs((int)len > avail ? buf + len - (size_t)avail : buf, stdout);
+        fputs("\033[?25h", stdout);
+        fflush(stdout);
+
+        k = read_key();
+        fputs("\033[?25l", stdout);
+        if (k == '\n' || k == '\r') return 1;
+        if (k == 27 || k == KEY_EOF) return 0;
+        if (k == 127 || k == 8) {
+            if (len > 0) buf[--len] = '\0';
+        } else if (k == 21) {                       /* Ctrl-U */
+            len = 0;
+            buf[0] = '\0';
+        } else if (k >= 32 && k < 256 && k != 127 && len + 1 < sz) {
+            buf[len++] = (char)k;
+            buf[len] = '\0';
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Config, feeds, cache                                               */
+/* ------------------------------------------------------------------ */
+
+static void ensure_config(void)
+{
+    FILE *f = fopen(config_path, "r");
+    if (f) { fclose(f); return; }
+    f = fopen(config_path, "w");
+    if (!f) return;
+    fputs("# CLI NEWS configuration\n"
+          "#\n"
+          "# Program used to open links (arguments allowed, no quoting).\n"
+          "# Terminal browsers (lynx, w3m, links, elinks) take over the\n"
+          "# screen; anything else is started in the background.\n"
+          "#browser=w3m\n"
+          "#browser=firefox\n", f);
+    fputs("#\n"
+          "# Force terminal handling on or off: yes / no (default: auto)\n"
+          "#browser_terminal=no\n"
+          "#\n", f);
+    fputs("# Command used to download a feed; the URL is appended.\n"
+          "# Default: first of curl, fetch, wget, ftp found in PATH.\n"
+          "#fetch=curl -fsSL --max-time 30\n", f);
+    fclose(f);
+}
+
+static void load_config(void)
+{
+    FILE *f;
+    char line[512], *k, *v, *eq;
+
+    ensure_config();
+    f = fopen(config_path, "r");
+    if (!f) return;
+    while (fgets(line, sizeof line, f)) {
+        k = trim(line);
+        if (*k == '#' || *k == '\0') continue;
+        eq = strchr(k, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        v = trim(eq + 1);
+        k = trim(k);
+        if (strcmp(k, "browser") == 0 && strlen(v) < sizeof cfg_browser)
+            strcpy(cfg_browser, v);
+        else if (strcmp(k, "fetch") == 0 && strlen(v) < sizeof cfg_fetch)
+            strcpy(cfg_fetch, v);
+        else if (strcmp(k, "browser_terminal") == 0)
+            cfg_term = (strcmp(v, "yes") == 0 || strcmp(v, "1") == 0 ||
+                        strcmp(v, "true") == 0);
+    }
+    fclose(f);
+}
+
+static void setup_fetch(void)
+{
+    size_t i;
+    int j;
+
+    fetch_argc = 0;
+    if (cfg_fetch[0])
+        fetch_argc = split_words(cfg_fetch, fetch_argv, 20);
+    if (fetch_argc == 0) {
+        for (i = 0; i < sizeof tools / sizeof tools[0]; i++) {
+            if (in_path(tools[i].name)) {
+                for (j = 0; tools[i].args[j]; j++)
+                    fetch_argv[fetch_argc++] = tools[i].args[j];
+                break;
+            }
+        }
+    }
+}
+
+static void load_feeds(void)
+{
+    FILE *f = fopen(feeds_path, "r");
+    char line[2048], *u;
+
+    if (!f) return;
+    while (fgets(line, sizeof line, f)) {
+        u = trim(line);
+        if (*u == '\0' || *u == '#') continue;
+        if (is_http(u) && !feed_exists(u)) feed_add(u);
+    }
+    fclose(f);
+}
+
+static void load_cache(void)
+{
+    FILE *f = fopen(cache_path, "r");
+    char line[LINK_MAX + TITLE_MAX + 8], *tab, *nl;
+    int c;
+
+    if (!f) return;
+    while (fgets(line, sizeof line, f)) {
+        nl = strchr(line, '\n');
+        if (nl) {
+            *nl = '\0';
+        } else if (!feof(f)) {            /* overlong line: skip it */
+            while ((c = getc(f)) != EOF && c != '\n')
+                ;
+            continue;
+        }
+        tab = strchr(line, '\t');
+        if (!tab) continue;
+        *tab = '\0';
+        if (is_http(tab + 1)) list_push(&all, line, tab + 1);
+    }
+    fclose(f);
+}
+
+/* New items are appended oldest-first so the newest ends up last. */
+static int merge_items(struct List *fresh)
+{
+    FILE *cf = fopen(cache_path, "a");
+    size_t k;
+    int added = 0;
+
+    for (k = fresh->n; k-- > 0; ) {
+        if (item_exists(fresh->v[k].link)) continue;
+        list_push(&all, fresh->v[k].title, fresh->v[k].link);
+        if (cf) fprintf(cf, "%s\t%s\n", fresh->v[k].title, fresh->v[k].link);
+        added++;
+    }
+    if (cf) fclose(cf);
+    return added;
+}
+
+static int fetch_feed(const char *url, int *added)
+{
+    struct Buf b;
+    struct List fresh;
+    char *argv[24];
+    int i, rc;
+
+    if (fetch_argc == 0) return -1;
+    for (i = 0; i < fetch_argc; i++) argv[i] = fetch_argv[i];
+    argv[i++] = (char *)url;
+    argv[i] = NULL;
+
+    b.p = NULL;
+    b.len = b.cap = 0;
+    rc = run_capture(argv, &b);
+    if (rc != 0 || !b.p) {
+        free(b.p);
+        return -1;
+    }
+    fresh.v = NULL;
+    fresh.n = fresh.cap = 0;
+    parse_feed(b.p, &fresh);
+    free(b.p);
+    *added += merge_items(&fresh);
+    list_free(&fresh);
+    return 0;
+}
+
+static void refresh_all(void)
+{
+    size_t i;
+    int added = 0, failed = 0;
+
+    if (fetch_argc == 0) {
+        set_msg("No downloader found: install curl, fetch or wget.");
+        return;
+    }
+    for (i = 0; i < nfeeds; i++) {
+        sprintf(status_msg, "Fetching %d/%d: %.120s",
+                (int)i + 1, (int)nfeeds, feeds[i]);
+        draw();
+        if (fetch_feed(feeds[i], &added) != 0) failed++;
+    }
+    sprintf(status_msg, "Done: %d new item(s), %d feed(s) failed.",
+            added, failed);
+    if (added > 0) sel = top = 0;
+}
+
+static void add_feed_ui(void)
+{
+    char url[1024], *u;
+    int added = 0;
+
+    if (!prompt_line("New feed URL (Esc cancels): ", url, sizeof url))
+        return;
+    u = trim(url);
+    if (*u == '\0') return;
+    if (!is_http(u) || strpbrk(u, " \t")) {
+        set_msg("Invalid URL: it must start with http:// or https://");
+        return;
+    }
+    if (feed_exists(u)) {
+        set_msg("That feed is already configured.");
+        return;
+    }
+    if (append_line(feeds_path, u) != 0) {
+        set_msg("Could not write the feeds file.");
+        return;
+    }
+    feed_add(u);
+    sprintf(status_msg, "Fetching %.150s ...", u);
+    draw();
+    if (fetch_feed(u, &added) != 0) {
+        sprintf(status_msg, "Feed saved, but download failed: %.120s", u);
+    } else {
+        sprintf(status_msg, "Feed added: %d new item(s).", added);
+        if (added > 0) sel = top = 0;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Opening links                                                      */
+/* ------------------------------------------------------------------ */
+
+static int browser_is_terminal(const char *prog)
+{
+    static const char *const names[] = {
+        "lynx", "w3m", "links", "links2", "elinks", "browsh", NULL
+    };
+    const char *b = strrchr(prog, '/');
+    int i;
+    b = b ? b + 1 : prog;
+    for (i = 0; names[i]; i++)
+        if (strcmp(b, names[i]) == 0) return 1;
+    return 0;
+}
+
+static void open_url(const char *url)
+{
+    char cmd[512], *argv[20];
+    int n, term, i;
+
+    cmd[0] = '\0';
+    if (cfg_browser[0]) {
+        strcpy(cmd, cfg_browser);
+    } else {
+        for (i = 0; browsers[i]; i++) {
+            if (in_path(browsers[i])) {
+                strcpy(cmd, browsers[i]);
+                break;
+            }
+        }
+    }
+    if (!cmd[0]) {
+        set_msg("No browser found. Set browser= in ~/.clinews_config");
+        return;
+    }
+    n = split_words(cmd, argv, 16);
+    if (n == 0) {
+        set_msg("Empty browser setting in ~/.clinews_config");
+        return;
+    }
+    if (!in_path(argv[0])) {
+        sprintf(status_msg, "Browser not found: %.100s", argv[0]);
+        return;
+    }
+    argv[n++] = (char *)url;
+    argv[n] = NULL;
+
+    term = (cfg_term >= 0) ? cfg_term : browser_is_terminal(argv[0]);
+    if (term) {
+        term_restore();
+        run_foreground(argv);
+        term_raw();
+    } else {
+        run_detached(argv);
+        sprintf(status_msg, "Opened in %.100s", argv[0]);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Main                                                               */
+/* ------------------------------------------------------------------ */
+
+int main(void)
+{
+    int running = 1, k, n, pp, maxtop, idx;
+
+    make_path(cache_path, ".clinews_cache");
+    make_path(feeds_path, ".clinews_feeds");
+    make_path(config_path, ".clinews_config");
+
+    load_config();
+    setup_fetch();
+    load_feeds();
+    load_cache();
+
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
+        fputs("clinews: this program needs an interactive terminal\n",
+              stderr);
+        return 1;
+    }
+    install_signals();
+    term_raw();
+    atexit(term_restore);
+
+    if (nfeeds == 0) set_msg("No feeds yet. Press F to add one.");
+    else refresh_all();
+
+    while (running && !got_sig) {
+        fix_view();
+        draw();
+        k = read_key();
+        if (got_sig) break;
+        status_msg[0] = '\0';
+        n = (int)all.n;
+        pp = page_now();
+
+        switch (k) {
+        case 'q': case 'Q': case KEY_EOF:
+            running = 0;
+            break;
+        case 'n': case 'N': case 14:            /* N or Ctrl-N */
+            maxtop = n - pp;
+            if (maxtop < 0) maxtop = 0;
+            if (top < maxtop) top++;
+            if (sel < top) sel = top;
+            break;
+        case 'p': case 'P': case 16:            /* P or Ctrl-P */
+            if (top > 0) top--;
+            if (sel >= top + pp) sel = top + pp - 1;
+            break;
+        case KEY_DOWN:
+            if (sel < n - 1) sel++;
+            break;
+        case KEY_UP:
+            if (sel > 0) sel--;
+            break;
+        case '\n': case '\r':
+            if (n > 0) {
+                idx = n - 1 - sel;
+                open_url(all.v[idx].link);
+            }
+            break;
+        case 'f': case 'F':
+            add_feed_ui();
+            break;
+        case 'r': case 'R':
+            refresh_all();
+            break;
+        default:
+            break;
+        }
+    }
+    return 0;
+}

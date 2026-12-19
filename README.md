@@ -1,2 +1,121 @@
-# clinews
-A small and portable news reader for CLI written on C89/POSIX. 
+# CLI NEWS
+
+A tiny RSS/Atom news reader for the terminal, written in plain ANSI C (C89)
+for Linux and BSD systems.
+
+It lists headlines with their website and full link, lets you move through
+them with the keyboard, and opens the selected story in the browser of your
+choice, either a terminal browser such as `w3m` or `lynx`, or a graphical one
+such as Firefox or Chromium.
+
+## Features
+
+- Headline list showing **title**, **site** and the **full link address**
+  (long headlines and links wrap over several lines instead of being cut off)
+- Keyboard-only navigation
+- Feeds are downloaded with `curl`, `fetch`, `wget` or `ftp`, whichever is
+  installed
+- RSS 2.0 and Atom support with a forgiving hand-written parser
+- All news is saved to a plain text cache, and your feed list is a plain text
+  file you can edit by hand
+- No external libraries: only a C compiler and libc are needed to build it
+  (no curses, no libcurl, no XML library)
+
+## Requirements
+
+- A C compiler (`cc`, `gcc` or `clang`) and `make`
+- One of `curl`, `fetch`, `wget` or `ftp` at runtime, for downloading feeds
+- A browser of your choice for opening links (optional but recommended)
+
+## Build and install
+
+```
+make
+./clinews
+```
+
+To install system-wide (default prefix is `/usr/local`):
+
+```
+make install
+```
+
+To remove it, run `make uninstall`. To clean the build, run `make clean`.
+
+## Usage
+
+On first run there are no feeds, so press **F**, type or paste an RSS/Atom
+URL (for example `https://hnrss.org/frontpage`) and press Enter. The feed is
+saved and downloaded immediately.
+
+| Key              | Action                                   |
+| ---------------- | ---------------------------------------- |
+| `N` or `Ctrl+N`  | Scroll the list down                     |
+| `P` or `Ctrl+P`  | Scroll the list up                       |
+| `Up` / `Down`    | Move the selection                       |
+| `Enter`          | Open the selected link in the browser    |
+| `F`              | Add a new feed (`Esc` cancels)           |
+| `R`              | Refresh all feeds                        |
+| `Q`              | Quit                                     |
+
+## Files
+
+All files live in your home directory:
+
+| File               | Purpose                                                      |
+| ------------------ | ------------------------------------------------------------ |
+| `~/.clinews_feeds` | Your feed URLs, one per line (`#` starts a comment)          |
+| `~/.clinews_cache` | Saved news, one `title<TAB>link` per line, never duplicated  |
+| `~/.clinews_config`| Settings (created automatically on first run)                |
+
+The cache only grows. Delete old lines from it whenever you like.
+
+## Configuration
+
+Edit `~/.clinews_config`. Lines starting with `#` are ignored.
+
+```
+# Program used to open links (arguments allowed, no quoting)
+browser=w3m
+
+# Force terminal handling on or off: yes / no (default: auto-detect)
+#browser_terminal=no
+
+# Command used to download a feed; the URL is appended
+#fetch=curl -fsSL --max-time 30
+```
+
+- **browser**: if not set, CLI NEWS uses the first one it finds of `w3m`,
+  `lynx`, `links`, `elinks`, `xdg-open`, `firefox`, `chromium`.
+  Terminal browsers take over the screen and return to CLI NEWS when you quit
+  them. Graphical browsers are started in the background.
+- **fetch**: if not set, CLI NEWS uses the first of `curl`, `fetch`, `wget`
+  or `ftp` found in your `PATH`.
+
+## Notes
+
+- **Text consoles (tty):** it works on the Linux and BSD text consoles, but
+  there is no graphical session, so set `browser=` to a terminal browser such
+  as `w3m` or `lynx`.
+- **Refreshing:** feeds are downloaded one at a time, and each download can
+  take up to 30 seconds. `Ctrl+C` quits immediately.
+- **Encodings:** feeds are expected to be UTF-8. Other encodings show
+  unconvertible characters as `?`.
+- **Safety:** only `http://` and `https://` links are accepted, control
+  characters in feeds are stripped, and downloaders and browsers are started
+  without a shell, so a feed cannot run commands on your machine.
+
+## License
+
+Copyright (C) 2026 Tálison de C. (<https://github.com/talisondec>)
+
+This program is free software; you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation; either version 2 of the License, or (at your option) any later
+version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+See the `LICENSE` file for the full license text.
