@@ -2,17 +2,19 @@
 
 A tiny RSS/Atom news reader for the terminal, written in plain ANSI C (C89) for Linux and BSD systems.
 
-It lists headlines with their website and full link, lets you move through them with the keyboard, and opens the selected story in the browser of your choice, either a terminal browser such as `w3m` or `lynx`, or a graphical one such as Firefox or Chromium.
+It lists headlines with their website and full link, lets you move through them with the keyboard, filter cached news by RSS source, and opens the selected story in the browser of your choice, either a terminal browser such as `w3m` or `lynx`, or a graphical one such as Firefox or Chromium.
 
 ## Features
 
 * Headline list showing **title**, **site** and the **full link address** (long headlines and links wrap over several lines instead of being cut off)
 * Keyboard-only navigation, including `Home` and `End` to jump to the newest and oldest entries
+* **Source filtering (`F`)** to view only cached news from a specific RSS/Atom feed, or switch back to `ALL`
 * **Search** with every match highlighted in the headline, site and link, and a keyboard shortcut to jump from match to match (case-insensitive, also for accented letters such as `ação` and `AÇÃO`)
 * Built-in cache pruning (`C`) to delete the oldest news items from both memory and `~/.clinews_cache`
 * Feeds are downloaded with `curl`, `fetch`, `wget` or `ftp`, whichever is installed
 * RSS 2.0 and Atom support with a forgiving hand-written parser
-* All news is saved to a plain text cache, and your feed list is a plain text file you can edit by hand
+* All news is saved to a plain text cache with source tracking (while staying backward-compatible with older cache entries), and your feed list is a plain text file you can edit by hand
+* Arbitrary-length line reading for both `~/.clinews_feeds` and `~/.clinews_cache`, so long headlines or URLs are never dropped
 * No external libraries: only a C compiler and libc are needed to build it (no curses, no libcurl, no XML library)
 
 ## Requirements
@@ -38,7 +40,7 @@ To remove it, run `make uninstall`. To clean the build, run `make clean`.
 
 ## Usage
 
-On first run there are no feeds, so press **F**, type or paste an RSS/Atom URL (for example `https://hnrss.org/frontpage`) and press Enter. The feed is saved and downloaded immediately.
+On first run there are no feeds, so press **A**, type or paste an RSS/Atom URL (for example `https://hnrss.org/frontpage`) and press Enter. The feed is saved and downloaded immediately.
 
 | Key | Action |
 | --- | --- |
@@ -48,11 +50,26 @@ On first run there are no feeds, so press **F**, type or paste an RSS/Atom URL (
 | `End` | Scroll down to the oldest (last) entry on the list |
 | `Up` / `Down` | Move the selection |
 | `Enter` | Open the selected link in the browser |
-| `F` | Add a new feed (`Esc` cancels) |
+| `F` | Filter news by RSS source (see below) |
+| `A` | Add a new feed (`Esc` cancels) |
 | `S` | Search (see below) |
 | `C` | Clear oldest news items from the cache (`Esc` cancels) |
 | `R` | Refresh all feeds |
 | `Q` | Quit |
+
+### Filtering by source
+
+Press **F** to open the RSS source selector. Choose `ALL (no filter)` to see every cached item, or pick a specific feed to narrow the list to that source. When a filter is active, the top bar displays `Filter: <feed-url>`.
+
+| Key | Action in filter menu |
+| --- | --- |
+| `Up` / `P` | Move up |
+| `Down` / `N` | Move down |
+| `Home` / `End` | Jump to the first (`ALL`) or last source |
+| `Enter` | Apply the selected filter |
+| `Esc` or `Q` | Cancel and keep the current filter |
+
+Matching ignores scheme differences (`http` vs `https`), leading `www.`, and trailing slashes. Older cache entries saved without a feed URL are matched by website host and automatically tagged with their feed URL the next time that feed is refreshed.
 
 ### Search
 
@@ -79,10 +96,10 @@ All files live in your home directory:
 | File | Purpose |
 | --- | --- |
 | `~/.clinews_feeds` | Your feed URLs, one per line (`#` starts a comment) |
-| `~/.clinews_cache` | Saved news, one `title<TAB>link` per line, never duplicated |
+| `~/.clinews_cache` | Saved news, one `title<TAB>link<TAB>feed` per line, never duplicated |
 | `~/.clinews_config` | Settings (created automatically on first run) |
 
-The cache only grows unless you clear entries with `C` or edit the file by hand.
+Older two-column (`title<TAB>link`) cache entries are still supported and are automatically updated with their source feed URL during refresh. The cache only grows unless you clear entries with `C` or edit the file by hand.
 
 ## Configuration
 

@@ -21,7 +21,7 @@
 
 CC      = cc
 CFLAGS  = -ansi -pedantic -Wall -Wextra -O2
-DEFS    = -D_POSIX_C_SOURCE=200809L
+DEFS    = -D_POSIX_C_SOURCE=200112L
 PREFIX  = /usr/local
 BIN     = clinews
 
