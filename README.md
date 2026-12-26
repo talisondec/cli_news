@@ -4,7 +4,7 @@ A tiny RSS/Atom news reader for the terminal, written in plain ANSI C (C89) for 
 
 It lists headlines with their website and full link, lets you move through them with the keyboard, filter cached news by RSS source, manage your feed list (add and delete sources) without leaving the program, and opens the selected story in the browser of your choice, either a terminal browser such as `w3m` or `lynx`, or a graphical one such as Firefox or Chromium.
 
-It is built for small systems: low memory use, low CPU use, and no dependencies beyond a C compiler.
+It is built for small systems: low memory use, low CPU use, and no build dependencies beyond a C compiler.
 
 ## Features
 
