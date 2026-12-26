@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <ctype.h>
 #include <errno.h>
 #include <signal.h>
@@ -37,11 +38,15 @@
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 
-#define VERSION     "0.7"
+#define VERSION     "0.8"
 #define MAX_FEED    (8UL * 1024UL * 1024UL)
 #define TITLE_MAX   512
 #define LINK_MAX    2048
 #define PBUF        1024
+#define MAX_LINE    (LINK_MAX * 2 + TITLE_MAX + 64)  /* longest cache line */
+#ifndef FETCH_DEADLINE
+#define FETCH_DEADLINE 60   /* seconds allowed for one whole download     */
+#endif
 #define TITLE_LINES 2       /* max screen lines used by a headline */
 #define LINK_LINES  4       /* max screen lines used by a link     */
 
@@ -70,14 +75,27 @@
 /* Data types and globals                                             */
 /* ------------------------------------------------------------------ */
 
-struct Item { char *title; char *link; char *feed; };
+/*
+ * One cached news item. feed_idx (index into the feed URL pool) and lhash
+ * (hash of the link, used to find known links quickly) are 32-bit so that
+ * together they take the 8 bytes feed_idx alone used to take: no extra RAM.
+ */
+struct Item { char *title; char *link; unsigned int feed_idx; unsigned int lhash; };
 struct List { struct Item *v; size_t n, cap; };
 struct Buf  { char *p; size_t len, cap; };
 struct Out  { char *p; size_t n, sz; };
 struct Hit  { int d, f, k; };         /* item (display index), field, nth */
 
 static struct List all;               /* every known item, oldest first */
-static struct List view;              /* active display buffer (all or filtered) */
+
+/* Interned pool of feed URLs referenced by items via Item.feed_idx */
+static char **feed_pool;
+static size_t npool, cappool;
+
+/* Active display view: indices into 'all' (no string duplication) */
+static size_t *view_idx;
+static size_t view_n, view_cap;
+
 static int filtered;                  /* 1 when view is filtered by feed */
 static char filter_feed[LINK_MAX];    /* active feed URL when filtered */
 
@@ -87,6 +105,7 @@ static size_t nfeeds, capfeeds;
 static char cache_path[PBUF], feeds_path[PBUF], config_path[PBUF];
 static char cfg_browser[256], cfg_fetch[256];
 static int  cfg_term = -1;            /* -1 auto, 0 no, 1 yes */
+static int  cfg_ask_del_feed = 1;     /* 1 prompt Y/N (default), 0 no prompt */
 
 static char *fetch_argv[24];
 static int   fetch_argc;
@@ -99,10 +118,14 @@ static char   query[256];             /* current search text            */
 static size_t qlen;                   /* its length in bytes            */
 static int    searching;              /* search mode on/off             */
 static struct Hit hit;                /* the match the cursor is on     */
+static int    stat_ok;                /* cached search counter is valid */
+static int    stat_pos, stat_total;   /* ... "pos/total" of that counter */
 static char obuf[65536];              /* stdout buffer: one write/redraw */
 
 static struct termios orig_tio;
 static volatile sig_atomic_t raw_on = 0;
+static int have_orig_tio;             /* orig_tio holds the user settings */
+static int cache_dirty;               /* feed tags changed: rewrite the cache */
 
 struct Tool { const char *name; char *args[10]; };
 static struct Tool tools[] = {
@@ -126,6 +149,7 @@ static int put_fit(const char *s, int width);
 static void pad(int n);
 static void mv(int r, int c);
 static void draw(void);
+static void rebuild_view(int keep_pos);
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                      */
@@ -341,12 +365,18 @@ static int append_line(const char *path, const char *line)
     return fclose(f) == 0 ? 0 : -1;
 }
 
-/* Read an entire line of arbitrary length from f into a dynamic buffer. */
-static int read_full_line(FILE *f, char **buf, size_t *cap)
+/*
+ * Read one line of any length from f into a dynamic buffer. At most
+ * MAX_LINE bytes are kept, so a corrupt file cannot use up all the memory;
+ * *toolong tells the caller that the line was longer (it must be skipped).
+ * Returns 0 at end of file.
+ */
+static int read_full_line(FILE *f, char **buf, size_t *cap, int *toolong)
 {
     size_t len = 0;
     int c;
 
+    *toolong = 0;
     if (!*buf || *cap == 0) {
         *cap = 1024;
         *buf = xrealloc(*buf, *cap);
@@ -354,18 +384,61 @@ static int read_full_line(FILE *f, char **buf, size_t *cap)
     for (;;) {
         c = getc(f);
         if (c == EOF) {
-            if (len == 0) return 0;
+            if (len == 0 && !*toolong) return 0;
             break;
         }
+        if (c == '\n') break;
+        if (len >= MAX_LINE) { *toolong = 1; continue; }
         if (len + 2 > *cap) {
             *cap *= 2;
             *buf = xrealloc(*buf, *cap);
         }
-        if (c == '\n') break;
         (*buf)[len++] = (char)c;
     }
     (*buf)[len] = '\0';
     return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Interned feed URL pool                                             */
+/* ------------------------------------------------------------------ */
+
+/* djb2 string hash, reduced to 32 bits. */
+static unsigned int hash_str(const char *s)
+{
+    unsigned long h = 5381UL;
+
+    while (*s) h = h * 33UL + (unsigned char)*s++;
+    return (unsigned int)(h & 0xFFFFFFFFUL);
+}
+
+static size_t pool_intern(const char *url)
+{
+    size_t i;
+    if (!url || !*url) return NO_ITEM;
+    if (npool >= 0xFFFFFFF0UL) return NO_ITEM;       /* index must fit 32 bits */
+    for (i = 0; i < npool; i++)
+        if (strcmp(feed_pool[i], url) == 0) return i;
+    if (npool == cappool) {
+        cappool = cappool ? cappool * 2 : 16;
+        feed_pool = xrealloc(feed_pool, cappool * sizeof *feed_pool);
+    }
+    feed_pool[npool] = dupstr(url);
+    return npool++;
+}
+
+static const char *item_feed_str(const struct Item *it)
+{
+    return ((size_t)it->feed_idx < npool) ? feed_pool[it->feed_idx] : NULL;
+}
+
+static void pool_free(void)
+{
+    size_t i;
+    for (i = 0; i < npool; i++) free(feed_pool[i]);
+    free(feed_pool);
+    feed_pool = NULL;
+    npool = cappool = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -381,7 +454,8 @@ static void list_push(struct List *l, const char *title, const char *link,
     }
     l->v[l->n].title = dupstr(title);
     l->v[l->n].link = dupstr(link);
-    l->v[l->n].feed = (feed && *feed) ? dupstr(feed) : NULL;
+    l->v[l->n].feed_idx = (unsigned int)pool_intern(feed);
+    l->v[l->n].lhash = hash_str(link);
     l->n++;
 }
 
@@ -391,31 +465,10 @@ static void list_free(struct List *l)
     for (i = 0; i < l->n; i++) {
         free(l->v[i].title);
         free(l->v[i].link);
-        free(l->v[i].feed);
     }
     free(l->v);
     l->v = NULL;
     l->n = l->cap = 0;
-}
-
-static void list_clear(struct List *l)
-{
-    size_t i;
-    for (i = 0; i < l->n; i++) {
-        free(l->v[i].title);
-        free(l->v[i].link);
-        free(l->v[i].feed);
-    }
-    l->n = 0;
-}
-
-/* Index of the cached item with this link, or NO_ITEM. */
-static size_t find_item(const char *link)
-{
-    size_t i;
-    for (i = 0; i < all.n; i++)
-        if (strcmp(all.v[i].link, link) == 0) return i;
-    return NO_ITEM;
 }
 
 static void feed_add(const char *u)
@@ -435,6 +488,17 @@ static int feed_exists(const char *u)
     for (i = 0; i < nfeeds; i++)
         if (feed_matches(feeds[i], u)) return 1;
     return 0;
+}
+
+/* Remove feed at index idx from 'feeds' array. */
+static void feed_remove_at(size_t idx)
+{
+    size_t i;
+    if (idx >= nfeeds) return;
+    free(feeds[idx]);
+    for (i = idx + 1; i < nfeeds; i++)
+        feeds[i - 1] = feeds[i];
+    nfeeds--;
 }
 
 /*
@@ -464,8 +528,10 @@ static int item_in_feed(const char *item_feed, const char *item_link,
 static void buf_add(struct Buf *b, const char *s, size_t n)
 {
     if (b->len + n + 1 > b->cap) {
-        size_t nc = b->cap ? b->cap : 16384;
-        while (nc < b->len + n + 1) nc *= 2;
+        size_t need = b->len + n + 1, nc = b->cap ? b->cap : 16384;
+        while (nc < need) nc *= 2;
+        /* doubling must not reserve twice the 8 MB download limit */
+        if (nc > MAX_FEED + 1 && need <= MAX_FEED + 1) nc = MAX_FEED + 1;
         b->p = xrealloc(b->p, nc);
         b->cap = nc;
     }
@@ -474,21 +540,36 @@ static void buf_add(struct Buf *b, const char *s, size_t n)
     b->p[b->len] = '\0';
 }
 
-/* Rebuild active display buffer 'view' from 'all' according to filter state. */
+static void view_push(size_t idx)
+{
+    if (view_n == view_cap) {
+        view_cap = view_cap ? view_cap * 2 : 64;
+        view_idx = xrealloc(view_idx, view_cap * sizeof *view_idx);
+    }
+    view_idx[view_n++] = idx;
+}
+
+static const struct Item *view_item(size_t i)
+{
+    return &all.v[view_idx[i]];
+}
+
+/* Rebuild active display index array 'view_idx' from 'all'. */
 static void rebuild_view(int keep_pos)
 {
     int old_sel = sel, old_top = top;
     size_t i;
 
-    list_clear(&view);
+    stat_ok = 0;                 /* search counter must be recounted */
+    view_n = 0;
     if (!filtered) {
         for (i = 0; i < all.n; i++)
-            list_push(&view, all.v[i].title, all.v[i].link, all.v[i].feed);
+            view_push(i);
     } else {
         for (i = 0; i < all.n; i++) {
-            if (item_in_feed(all.v[i].feed, all.v[i].link, filter_feed))
-                list_push(&view, all.v[i].title, all.v[i].link,
-                          all.v[i].feed);
+            if (item_in_feed(item_feed_str(&all.v[i]), all.v[i].link,
+                             filter_feed))
+                view_push(i);
         }
     }
 
@@ -499,11 +580,11 @@ static void rebuild_view(int keep_pos)
         sel = 0;
         top = 0;
     }
-    if (view.n == 0) {
+    if (view_n == 0) {
         sel = 0;
         top = 0;
-    } else if (sel >= (int)view.n) {
-        sel = (int)view.n - 1;
+    } else if (sel >= (int)view_n) {
+        sel = (int)view_n - 1;
     }
 }
 
@@ -674,11 +755,11 @@ static void clean_text(const char *s, size_t n, char *dst, size_t dstsz)
     o.n = 0;
     o.sz = dstsz;
     while (i < n) {
-        if (s[i] == '<' && strncmp(s + i, "<![CDATA[", 9) == 0) {
+        if (s[i] == '<' && n - i >= 9 && strncmp(s + i, "<![CDATA[", 9) == 0) {
             i += 9;
-            while (i < n && strncmp(s + i, "]]>", 3) != 0)
+            while (i < n && !(n - i >= 3 && strncmp(s + i, "]]>", 3) == 0))
                 out_ch(&o, s[i++]);
-            i += 3;
+            if (i + 3 <= n) i += 3;
         } else if (s[i] == '&' && decode_entity(s + i, n - i, &cp, &used)) {
             i += used;
             if (cp < 0xA0UL) {
@@ -769,6 +850,12 @@ static void parse_feed(const char *xml, const char *feed_url,
     int closing, selfc, in_item = 0;
     char title[TITLE_MAX], link[LINK_MAX], tmp[LINK_MAX], guid[LINK_MAX];
     char rel[32];
+    /*
+     * If no closing tag of some kind exists after this point, none exists
+     * later either. Remember that, so a broken feed full of unclosed tags
+     * costs one scan instead of one scan per tag (quadratic time).
+     */
+    int no_title = 0, no_guid = 0, no_link = 0, no_source = 0;
 
     title[0] = link[0] = guid[0] = '\0';
     while ((p = strchr(p, '<')) != NULL) {
@@ -816,18 +903,19 @@ static void parse_feed(const char *xml, const char *feed_url,
             }
         } else if (in_item && !closing && !selfc &&
                    name_is(name, nl, "source")) {
-            close = find_close(p, "source");   /* skip nested feed info */
-            if (close) p = close;
+            close = no_source ? NULL : find_close(p, "source");
+            if (close) p = close;              /* skip nested feed info */
+            else no_source = 1;
         } else if (in_item && !closing && !selfc &&
                    name_is(name, nl, "title")) {
-            close = find_close(p, "title");
-            if (!close) break;
+            close = no_title ? NULL : find_close(p, "title");
+            if (!close) { no_title = 1; continue; }
             clean_text(p, (size_t)(close - p), title, sizeof title);
             p = close;
         } else if (in_item && !closing && !selfc &&
                    name_is(name, nl, "guid")) {
-            close = find_close(p, "guid");
-            if (!close) break;
+            close = no_guid ? NULL : find_close(p, "guid");
+            if (!close) { no_guid = 1; continue; }
             clean_text(p, (size_t)(close - p), guid, sizeof guid);
             p = close;
         } else if (in_item && !closing && name_is(name, nl, "link")) {
@@ -839,8 +927,8 @@ static void parse_feed(const char *xml, const char *feed_url,
                     clean_text(tmp, strlen(tmp), link, sizeof link);
             } else if (!selfc) {
                 /* RSS style: <link>http://...</link> */
-                close = find_close(p, "link");
-                if (!close) break;
+                close = no_link ? NULL : find_close(p, "link");
+                if (!close) { no_link = 1; continue; }
                 clean_text(p, (size_t)(close - p), link, sizeof link);
                 p = close;
             }
@@ -854,10 +942,13 @@ static void parse_feed(const char *xml, const char *feed_url,
 
 static int run_capture(char **argv, struct Buf *b)
 {
-    int fd[2], st = 0, dn, ok = 1;
+    int fd[2], st = 0, dn, ok = 1, n;
     pid_t pid, w;
     char tmp[8192];
     ssize_t r;
+    time_t t_end, left;
+    fd_set rf;
+    struct timeval tv;
 
     if (pipe(fd) < 0) return -1;
     pid = fork();
@@ -880,15 +971,40 @@ static int run_capture(char **argv, struct Buf *b)
         _exit(127);
     }
     close(fd[1]);
+    /*
+     * wget, fetch and ftp only time out per read, so a server that trickles
+     * data could block the program for ever: give the whole download a
+     * deadline and stop the downloader when it passes.
+     */
+    t_end = time(NULL) + FETCH_DEADLINE;
     for (;;) {
+        left = t_end - time(NULL);
+        if (left <= 0) { ok = 0; kill(pid, SIGKILL); break; }
+        FD_ZERO(&rf);
+        FD_SET(fd[0], &rf);
+        tv.tv_sec = left;
+        tv.tv_usec = 0;
+        n = select(fd[0] + 1, &rf, NULL, NULL, &tv);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ok = 0;
+            kill(pid, SIGKILL);
+            break;
+        }
+        if (n == 0) continue;                    /* re-check the deadline */
         r = read(fd[0], tmp, sizeof tmp);
         if (r == 0) break;
         if (r < 0) {
             if (errno == EINTR) continue;
             ok = 0;
+            kill(pid, SIGKILL);
             break;
         }
-        if (b->len + (size_t)r > MAX_FEED) { ok = 0; break; }
+        if (b->len + (size_t)r > MAX_FEED) {
+            ok = 0;
+            kill(pid, SIGKILL);
+            break;
+        }
         buf_add(b, tmp, (size_t)r);
     }
     close(fd[0]);
@@ -969,7 +1085,10 @@ static void term_restore(void)
 static void term_raw(void)
 {
     struct termios t;
-    if (tcgetattr(STDIN_FILENO, &orig_tio) < 0) return;
+    if (!have_orig_tio) {            /* not again after a browser returns */
+        if (tcgetattr(STDIN_FILENO, &orig_tio) < 0) return;
+        have_orig_tio = 1;
+    }
     t = orig_tio;
     t.c_iflag &= ~(tcflag_t)IXON;
     t.c_lflag &= ~(tcflag_t)(ICANON | ECHO | IEXTEN);
@@ -1048,7 +1167,7 @@ static int byte_ready(void)
     FD_ZERO(&fds);
     FD_SET(STDIN_FILENO, &fds);
     tv.tv_sec = 0;
-    tv.tv_usec = 50000;
+    tv.tv_usec = 150000;
     return select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv) > 0;
 }
 
@@ -1329,14 +1448,15 @@ static void put_wrapped(const char *s, int width, int maxl, int row,
 /* Screen lines used by an item: headline, site, link and a blank line. */
 static int item_h(int idx, int cols)
 {
-    return wrap_lines(view.v[idx].title, cols - 3, TITLE_LINES) + 1 +
-           wrap_lines(view.v[idx].link, cols - 10, LINK_LINES) + 1;
+    const struct Item *it = view_item((size_t)idx);
+    return wrap_lines(it->title, cols - 3, TITLE_LINES) + 1 +
+           wrap_lines(it->link, cols - 10, LINK_LINES) + 1;
 }
 
 /* Last display index that is fully visible when 'first' is on top. */
 static int last_visible(int first, int rows, int cols)
 {
-    int n = (int)view.n, d, h, used = 0, last = first, avail = rows - 2;
+    int n = (int)view_n, d, h, used = 0, last = first, avail = rows - 2;
 
     for (d = first; d < n; d++) {
         h = item_h(n - 1 - d, cols);
@@ -1350,7 +1470,7 @@ static int last_visible(int first, int rows, int cols)
 /* Highest 'top' that still fills the screen (no scrolling into void). */
 static int max_top(int rows, int cols)
 {
-    int n = (int)view.n, d, h, used = 0, t = n - 1, avail = rows - 2;
+    int n = (int)view_n, d, h, used = 0, t = n - 1, avail = rows - 2;
 
     if (n == 0) return 0;
     for (d = n - 1; d >= 0; d--) {
@@ -1364,7 +1484,7 @@ static int max_top(int rows, int cols)
 
 static void fix_view(void)
 {
-    int n = (int)view.n, rows, cols, mt;
+    int n = (int)view_n, rows, cols, mt;
 
     get_size(&rows, &cols);
     if (n == 0) { sel = top = 0; return; }
@@ -1380,11 +1500,11 @@ static void fix_view(void)
 /* Text of field f (0 title, 1 site, 2 link) of display item d. */
 static const char *field_text(int d, int f, char *hb, size_t hbsz)
 {
-    int idx = (int)view.n - 1 - d;
+    const struct Item *it = view_item((size_t)((int)view_n - 1 - d));
 
-    if (f == 0) return view.v[idx].title;
-    if (f == 2) return view.v[idx].link;
-    host_of(view.v[idx].link, hb, hbsz);
+    if (f == 0) return it->title;
+    if (f == 2) return it->link;
+    host_of(it->link, hb, hbsz);
     return hb;
 }
 
@@ -1404,7 +1524,7 @@ static int count_field(const char *s)
 static int hit_from(struct Hit *h, size_t start)
 {
     char hb[256];
-    size_t slots = view.n * 3, s, t;
+    size_t slots = view_n * 3, s, t;
 
     if (slots == 0) return 0;
     for (s = 0; s < slots; s++) {
@@ -1424,7 +1544,7 @@ static int hit_from(struct Hit *h, size_t start)
 static int hit_next(struct Hit *h)
 {
     char hb[256];
-    size_t n = view.n, slots = n * 3, slot, s, t;
+    size_t n = view_n, slots = n * 3, slot, s, t;
     int c;
 
     if (n == 0) return 0;
@@ -1450,7 +1570,7 @@ static int hit_next(struct Hit *h)
 static int hit_prev(struct Hit *h)
 {
     char hb[256];
-    size_t n = view.n, slots = n * 3, slot, s, t;
+    size_t n = view_n, slots = n * 3, slot, s, t;
     int c;
 
     if (n == 0) return 0;
@@ -1471,21 +1591,44 @@ static int hit_prev(struct Hit *h)
     return 0;
 }
 
-/* Position of the current match and the total number of matches. */
+/*
+ * Position of the current match and the total number of matches. Counting
+ * walks the whole list, so the result is kept (stat_ok) and only recomputed
+ * after the list, the search text or the cursor jumps; moving to the next
+ * or previous match just adds or subtracts one (stat_step).
+ */
 static void hit_stats(int *pos, int *total)
 {
     char hb[256];
-    int n = (int)view.n, d, f, c, t = 0, p = 0;
+    int n = (int)view_n, d, f, c, t = 0, p = 0;
 
-    for (d = 0; d < n; d++) {
-        for (f = 0; f < 3; f++) {
-            c = count_field(field_text(d, f, hb, sizeof hb));
-            if (d == hit.d && f == hit.f) p = t + hit.k + 1;
-            t += c;
+    if (!stat_ok) {
+        for (d = 0; d < n; d++) {
+            for (f = 0; f < 3; f++) {
+                c = count_field(field_text(d, f, hb, sizeof hb));
+                if (d == hit.d && f == hit.f) p = t + hit.k + 1;
+                t += c;
+            }
         }
+        stat_pos = p;
+        stat_total = t;
+        stat_ok = 1;
     }
-    *pos = p;
-    *total = t;
+    *pos = stat_pos;
+    *total = stat_total;
+}
+
+/* The cursor moved one match forward (dir > 0) or back (dir < 0). */
+static void stat_step(int dir)
+{
+    if (!stat_ok || stat_total <= 0) {
+        stat_ok = 0;
+        return;
+    }
+    if (dir > 0)
+        stat_pos = (stat_pos >= stat_total) ? 1 : stat_pos + 1;
+    else
+        stat_pos = (stat_pos <= 1) ? stat_total : stat_pos - 1;
 }
 
 /* Occurrence to paint as "current" in field f of display item d, or -1. */
@@ -1521,12 +1664,13 @@ static void draw(void)
     get_size(&rows, &cols);
     last_rows = rows;
     last_cols = cols;
-    n = (int)view.n;
+    n = (int)view_n;
 
     fputs("\033[H\033[2J", stdout);
 
-    sprintf(hdr, " CLI NEWS %s | %d items | %d feeds", VERSION, n,
-            (int)nfeeds);
+    sprintf(hdr, " CLI NEWS %s | %d %s | %d %s", VERSION, n,
+            n == 1 ? "item" : "items", (int)nfeeds,
+            nfeeds == 1 ? "feed" : "feeds");
     if (filtered) {
         copy_cut(fshow, filter_feed, 32);
         sprintf(hdr + strlen(hdr), " | Filter: %s", fshow);
@@ -1553,15 +1697,17 @@ static void draw(void)
 
     r = 2;
     for (d = top; d < n && r <= rows - 1; d++) {
+        const struct Item *it;
         idx = n - 1 - d;                    /* newest first */
+        it = view_item((size_t)idx);
         h = item_h(idx, cols);
-        tl = wrap_lines(view.v[idx].title, cols - 3, TITLE_LINES);
-        host_of(view.v[idx].link, host, sizeof host);
+        tl = wrap_lines(it->title, cols - 3, TITLE_LINES);
+        host_of(it->link, host, sizeof host);
 
         fputs(d == sel ? "\033[7m" : "\033[1m", stdout);
         mv(r, 1);
         fputs(d == sel ? "> " : "  ", stdout);
-        put_wrapped(view.v[idx].title, cols - 3, TITLE_LINES, r, 3,
+        put_wrapped(it->title, cols - 3, TITLE_LINES, r, 3,
                     rows - 1, cur_k(d, 0),
                     d == sel ? "\033[0m\033[7m" : "\033[0m\033[1m");
         fputs("\033[0m", stdout);
@@ -1575,7 +1721,7 @@ static void draw(void)
         if (r + tl + 1 <= rows - 1) {
             mv(r + tl + 1, 1);
             fputs("   Link: ", stdout);
-            put_wrapped(view.v[idx].link, cols - 10, LINK_LINES,
+            put_wrapped(it->link, cols - 10, LINK_LINES,
                         r + tl + 1, 10, rows - 1, cur_k(d, 2), "\033[0m");
         }
         r += h;
@@ -1629,6 +1775,26 @@ static int prompt_line(const char *prompt, char *buf, size_t sz)
     }
 }
 
+/* Ask Y/N confirmation on the bottom row. Returns 1 for Y, 0 for N/cancel. */
+static int confirm_yn(const char *prompt)
+{
+    int rows, cols, k, w;
+
+    for (;;) {
+        get_size(&rows, &cols);
+        mv(rows, 1);
+        fputs("\033[0m\033[2K\033[7m", stdout);
+        w = put_fit(prompt, cols - 1);
+        pad(cols - 1 - w);
+        fputs("\033[0m", stdout);
+        fflush(stdout);
+
+        k = read_key();
+        if (k == 'y' || k == 'Y') return 1;
+        if (k == 'n' || k == 'N' || k == 27 || k == KEY_EOF) return 0;
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* Config, feeds, cache                                               */
 /* ------------------------------------------------------------------ */
@@ -1650,6 +1816,9 @@ static void ensure_config(void)
           "# Force terminal handling on or off: yes / no (default: auto)\n"
           "#browser_terminal=no\n"
           "#\n", f);
+    fputs("# Ask Y/N confirmation before deleting a feed source: y / n\n"
+          "ask_del_feed=y\n"
+          "#\n", f);
     fputs("# Command used to download a feed; the URL is appended.\n"
           "# Default: first of curl, fetch, wget, ftp found in PATH.\n"
           "#fetch=curl -fsSL --max-time 30\n", f);
@@ -1660,13 +1829,25 @@ static void load_config(void)
 {
     FILE *f;
     char line[512], *k, *v, *eq;
+    int has_ask_del_feed = 0;
 
     ensure_config();
     f = fopen(config_path, "r");
     if (!f) return;
     while (fgets(line, sizeof line, f)) {
+        if (!strchr(line, '\n') && !feof(f)) {   /* over-long line: skip it */
+            int ch;                                /* whole, not its tail     */
+            while ((ch = getc(f)) != EOF && ch != '\n')
+                ;
+            continue;
+        }
         k = trim(line);
-        if (*k == '#' || *k == '\0') continue;
+        if (*k == '\0') continue;
+        if (*k == '#') {
+            if (strstr(k + 1, "ask_del_feed=") != NULL)
+                has_ask_del_feed = 1;
+            continue;
+        }
         eq = strchr(k, '=');
         if (!eq) continue;
         *eq = '\0';
@@ -1679,8 +1860,27 @@ static void load_config(void)
         else if (strcmp(k, "browser_terminal") == 0)
             cfg_term = (strcmp(v, "yes") == 0 || strcmp(v, "1") == 0 ||
                         strcmp(v, "true") == 0);
+        else if (strcmp(k, "ask_del_feed") == 0) {
+            has_ask_del_feed = 1;
+            if (tolower((unsigned char)v[0]) == 'n' || strcmp(v, "0") == 0 ||
+                ci_prefix(v, "false") || ci_prefix(v, "no"))
+                cfg_ask_del_feed = 0;
+            else if (tolower((unsigned char)v[0]) == 'y' || strcmp(v, "1") == 0 ||
+                     ci_prefix(v, "true") || ci_prefix(v, "yes"))
+                cfg_ask_del_feed = 1;
+        }
     }
     fclose(f);
+
+    if (!has_ask_del_feed) {
+        f = open_append(config_path);
+        if (f) {
+            fputs("\n# Ask Y/N confirmation before deleting a feed source: y / n\n"
+                  "ask_del_feed=y\n", f);
+            fclose(f);
+        }
+        cfg_ask_del_feed = 1;
+    }
 }
 
 static void setup_fetch(void)
@@ -1707,15 +1907,73 @@ static void load_feeds(void)
     FILE *f = fopen(feeds_path, "r");
     char *line = NULL, *u;
     size_t cap = 0;
+    int toolong;
 
     if (!f) return;
-    while (read_full_line(f, &line, &cap)) {
+    while (read_full_line(f, &line, &cap, &toolong)) {
+        if (toolong) continue;
         u = trim(line);
         if (*u == '\0' || *u == '#') continue;
-        if (is_http(u) && !feed_exists(u)) feed_add(u);
+        /* a space or tab would break the tab-separated cache format */
+        if (is_http(u) && !strpbrk(u, " \t") && strlen(u) < LINK_MAX &&
+            !feed_exists(u))
+            feed_add(u);
     }
     free(line);
     fclose(f);
+}
+
+/*
+ * Remove the line(s) naming feed 'url' from feeds_path. Every other line
+ * (comments, notes, disabled entries) is copied unchanged, so deleting a
+ * feed never destroys what the user wrote in the file. Long lines are
+ * copied through in chunks without being parsed.
+ */
+static int remove_feed_from_file(const char *url)
+{
+    char tmp[PBUF + 16], line[4096], copy[4096], *t;
+    FILE *in, *out;
+    int cont = 0, complete, drop;
+    size_t len;
+
+    if (strlen(feeds_path) + 5 >= sizeof tmp) return -1;
+    in = fopen(feeds_path, "r");
+    if (!in) return 0;                        /* no file: nothing to remove */
+    strcpy(tmp, feeds_path);
+    strcat(tmp, ".tmp");
+    out = fopen(tmp, "w");
+    if (!out) {
+        fclose(in);
+        return -1;
+    }
+    while (fgets(line, sizeof line, in)) {
+        len = strlen(line);
+        complete = (len > 0 && line[len - 1] == '\n') || feof(in);
+        drop = 0;
+        if (!cont && complete) {
+            memcpy(copy, line, len + 1);
+            t = trim(copy);
+            drop = is_http(t) && (strcmp(t, url) == 0 || feed_matches(t, url));
+        }
+        cont = !complete;                     /* line continues in next chunk */
+        if (drop) continue;
+        if (fputs(line, out) == EOF) {
+            fclose(in);
+            fclose(out);
+            remove(tmp);
+            return -1;
+        }
+    }
+    fclose(in);
+    if (fclose(out) != 0) {
+        remove(tmp);
+        return -1;
+    }
+    if (rename(tmp, feeds_path) != 0) {
+        remove(tmp);
+        return -1;
+    }
+    return 0;
 }
 
 static void load_cache(void)
@@ -1723,9 +1981,11 @@ static void load_cache(void)
     FILE *f = fopen(cache_path, "r");
     char *line = NULL, *tab1, *tab2;
     size_t cap = 0;
+    int toolong;
 
     if (!f) return;
-    while (read_full_line(f, &line, &cap)) {
+    while (read_full_line(f, &line, &cap, &toolong)) {
+        if (toolong) continue;
         tab1 = strchr(line, '\t');
         if (!tab1) continue;
         *tab1 = '\0';
@@ -1757,10 +2017,10 @@ static int save_cache(void)
     f = fopen(tmp, "w");
     if (!f) return -1;
     for (i = 0; i < all.n; i++) {
+        const char *fd = item_feed_str(&all.v[i]);
         int rc;
-        if (all.v[i].feed && all.v[i].feed[0])
-            rc = fprintf(f, "%s\t%s\t%s\n", all.v[i].title, all.v[i].link,
-                         all.v[i].feed);
+        if (fd && fd[0])
+            rc = fprintf(f, "%s\t%s\t%s\n", all.v[i].title, all.v[i].link, fd);
         else
             rc = fprintf(f, "%s\t%s\n", all.v[i].title, all.v[i].link);
         if (rc < 0) {
@@ -1785,44 +2045,106 @@ static int save_cache(void)
  * are already cached (for example entries written by older versions, which
  * have no feed) learn which feed serves them; the cache is then rewritten
  * once so that the information is kept.
+ *
+ * To know which incoming links are already cached, the incoming links go
+ * into a small temporary hash table and the cache is read once; looking
+ * every link up with its own scan of the whole cache cost
+ * (incoming x cached) string comparisons per refresh.
  */
 static int merge_items(struct List *fresh)
 {
     FILE *cf = NULL;
-    size_t k, at;
+    size_t nf = fresh->n, k, i, at, tsz, slot, *tab, *found;
+    unsigned int *fh, h;
+    unsigned char *dup;
     int added = 0, dirty = 0;
-    const char *fd;
+    const char *fd, *cur;
 
-    for (k = fresh->n; k-- > 0; ) {
-        at = find_item(fresh->v[k].link);
+    if (nf == 0) return 0;
+    for (tsz = 16; tsz < nf * 2; tsz *= 2)
+        ;
+    tab = xrealloc(NULL, tsz * sizeof *tab);       /* stores k + 1; 0 = empty */
+    memset(tab, 0, tsz * sizeof *tab);
+    found = xrealloc(NULL, nf * sizeof *found);
+    fh = xrealloc(NULL, nf * sizeof *fh);
+    dup = xrealloc(NULL, nf);
+    memset(dup, 0, nf);
+
+    /* Index in processing order (oldest first). A link repeated inside the
+     * feed is handled once, by the first one processed. */
+    for (k = nf; k-- > 0; ) {
+        found[k] = NO_ITEM;
+        fh[k] = fresh->v[k].lhash;
+        for (slot = fh[k] & (tsz - 1); tab[slot];
+             slot = (slot + 1) & (tsz - 1)) {
+            if (fh[tab[slot] - 1] == fh[k] &&
+                strcmp(fresh->v[tab[slot] - 1].link, fresh->v[k].link) == 0) {
+                dup[k] = 1;
+                break;
+            }
+        }
+        if (!dup[k]) tab[slot] = k + 1;
+    }
+
+    /* One pass over the cache: which incoming links does it already hold?
+     * Every cached item carries the hash of its link, so only items whose
+     * hash is in the table cost a string comparison. */
+    for (i = 0; i < all.n; i++) {
+        h = all.v[i].lhash;
+        for (slot = h & (tsz - 1); tab[slot]; slot = (slot + 1) & (tsz - 1)) {
+            k = tab[slot] - 1;
+            if (fh[k] == h && found[k] == NO_ITEM &&
+                strcmp(fresh->v[k].link, all.v[i].link) == 0) {
+                found[k] = i;
+                break;
+            }
+        }
+    }
+
+    for (k = nf; k-- > 0; ) {
+        if (dup[k]) continue;
+        at = found[k];
         if (at != NO_ITEM) {
-            fd = fresh->v[k].feed;
+            fd = item_feed_str(&fresh->v[k]);
             if (fd && *fd) {
-                char *cur = all.v[at].feed;
+                cur = item_feed_str(&all.v[at]);
                 if (!cur || !*cur ||
                     (strcmp(cur, fd) != 0 && !feed_exists(cur))) {
-                    free(all.v[at].feed);
-                    all.v[at].feed = dupstr(fd);
+                    all.v[at].feed_idx = (unsigned int)pool_intern(fd);
                     dirty = 1;
                 }
             }
             continue;
         }
         if (!cf) cf = open_append(cache_path);
-        list_push(&all, fresh->v[k].title, fresh->v[k].link, fresh->v[k].feed);
+        fd = item_feed_str(&fresh->v[k]);
+        list_push(&all, fresh->v[k].title, fresh->v[k].link, fd);
         if (cf) {
-            if (fresh->v[k].feed && fresh->v[k].feed[0])
+            if (fd && fd[0])
                 fprintf(cf, "%s\t%s\t%s\n", fresh->v[k].title,
-                        fresh->v[k].link, fresh->v[k].feed);
+                        fresh->v[k].link, fd);
             else
                 fprintf(cf, "%s\t%s\n", fresh->v[k].title,
                         fresh->v[k].link);
         }
         added++;
     }
+    free(tab);
+    free(found);
+    free(fh);
+    free(dup);
     if (cf) fclose(cf);
-    if (dirty) save_cache();
+    if (dirty) cache_dirty = 1;      /* rewritten once, by flush_cache() */
     return added;
+}
+
+/* Rewrite the cache if feed tags changed (once per refresh, not per feed). */
+static void flush_cache(void)
+{
+    if (!cache_dirty) return;
+    cache_dirty = 0;
+    if (save_cache() != 0)
+        set_msg("Warning: failed to update feed tags in ~/.clinews_cache.");
 }
 
 static int fetch_feed(const char *url, int *added)
@@ -1844,6 +2166,8 @@ static int fetch_feed(const char *url, int *added)
         free(b.p);
         return -1;
     }
+    if (b.cap > b.len + 1)                 /* return the unused slack */
+        b.p = xrealloc(b.p, b.len + 1);
     fresh.v = NULL;
     fresh.n = fresh.cap = 0;
     parse_feed(b.p, url, &fresh);
@@ -1870,29 +2194,32 @@ static void refresh_all(void)
     }
     sprintf(status_msg, "Done: %d new item(s), %d feed(s) failed.",
             added, failed);
+    flush_cache();
     rebuild_view(added > 0 ? 0 : 1);
 }
 
-static void add_feed_ui(void)
+/* Add a feed URL. Returns 1 if added to 'feeds', 0 otherwise. */
+static int add_feed_core(int *added_items_out)
 {
     char url[1024], *u;
     int added = 0;
 
+    if (added_items_out) *added_items_out = 0;
     if (!prompt_line("New feed URL (Esc cancels): ", url, sizeof url))
-        return;
+        return 0;
     u = trim(url);
-    if (*u == '\0') return;
+    if (*u == '\0') return 0;
     if (!is_http(u) || strpbrk(u, " \t")) {
         set_msg("Invalid URL: it must start with http:// or https://");
-        return;
+        return 0;
     }
     if (feed_exists(u)) {
         set_msg("That feed is already configured.");
-        return;
+        return 0;
     }
     if (append_line(feeds_path, u) != 0) {
         set_msg("Could not write the feeds file.");
-        return;
+        return 0;
     }
     feed_add(u);
     sprintf(status_msg, "Fetching %.150s ...", u);
@@ -1901,8 +2228,16 @@ static void add_feed_ui(void)
         sprintf(status_msg, "Feed saved, but download failed: %.120s", u);
     } else {
         sprintf(status_msg, "Feed added: %d new item(s).", added);
+        flush_cache();
         rebuild_view(added > 0 ? 0 : 1);
     }
+    if (added_items_out) *added_items_out = added;
+    return 1;
+}
+
+static void add_feed_ui(void)
+{
+    add_feed_core(NULL);
 }
 
 static void clear_cache_ui(void)
@@ -1917,6 +2252,10 @@ static void clear_cache_ui(void)
     }
     if (!prompt_line("Delete oldest N items (Esc cancels): ", in, sizeof in))
         return;
+    {
+        char *t = trim(in);
+        memmove(in, t, strlen(t) + 1);
+    }
     if (in[0] == '\0') {
         set_msg("Invalid number: digits only.");
         return;
@@ -1943,7 +2282,6 @@ static void clear_cache_ui(void)
     for (i = 0; i < count; i++) {
         free(all.v[i].title);
         free(all.v[i].link);
-        free(all.v[i].feed);
     }
     rem = all.n - count;
     if (rem > 0)
@@ -1979,7 +2317,7 @@ static const char *filter_option_url(int opt)
 static void draw_filter_menu(int cur, int ftop)
 {
     static const char fhelp[] =
-        " Up/Dn choose | Enter apply | Esc/Q cancel";
+        " Up/Dn choose | Enter apply | A add | D delete | Esc/Q cancel";
     int rows, cols, total, r, i, w;
     char hdr[160], lbl[LINK_MAX + 32];
 
@@ -1990,8 +2328,8 @@ static void draw_filter_menu(int cur, int ftop)
 
     fputs("\033[H\033[2J", stdout);
 
-    sprintf(hdr, " CLI NEWS %s | Filter by RSS Source (%d sources)",
-            VERSION, (int)nfeeds);
+    sprintf(hdr, " CLI NEWS %s | Filter by RSS Source (%d %s)",
+            VERSION, (int)nfeeds, nfeeds == 1 ? "source" : "sources");
     fputs("\033[7m", stdout);
     w = put_fit(hdr, cols - 1);
     pad(cols - 1 - w);
@@ -2027,15 +2365,60 @@ static void draw_filter_menu(int cur, int ftop)
 
     mv(rows, 1);
     fputs("\033[7m", stdout);
-    w = put_fit(fhelp, cols - 1);
+    w = put_fit(status_msg[0] ? status_msg : fhelp, cols - 1);
     pad(cols - 1 - w);
     fputs("\033[0m", stdout);
     fflush(stdout);
 }
 
+/* Returns 1 when the deleted feed was the active filter (view reset). */
+static int delete_selected_feed(int *cur)
+{
+    size_t fidx;
+    char ask[256], del_url[LINK_MAX];
+    int reset = 0;
+
+    if (*cur <= 0 || (size_t)(*cur - 1) >= nfeeds) {
+        set_msg("Select a feed source first (cannot delete ALL).");
+        return 0;
+    }
+    fidx = (size_t)(*cur - 1);
+    if (cfg_ask_del_feed) {
+        char qurl[96];
+        copy_cut(qurl, feeds[fidx], 80);
+        sprintf(ask, " Delete feed \"%s\"? (Y/N): ", qurl);
+        if (!confirm_yn(ask)) {
+            set_msg("Feed deletion cancelled.");
+            return 0;
+        }
+    }
+
+    strncpy(del_url, feeds[fidx], sizeof del_url - 1);
+    del_url[sizeof del_url - 1] = '\0';
+
+    feed_remove_at(fidx);
+    if (remove_feed_from_file(del_url) != 0)
+        set_msg("Removed from list, but failed to update ~/.clinews_feeds.");
+    else
+        sprintf(status_msg, "Deleted feed: %.120s", del_url);
+
+    if (filtered && feed_matches(del_url, filter_feed)) {
+        filtered = 0;
+        filter_feed[0] = '\0';
+        rebuild_view(0);
+        reset = 1;
+    } else if (filtered) {
+        rebuild_view(1);       /* which items count as "this feed" can change */
+    }
+
+    if (*cur > (int)nfeeds) *cur = (int)nfeeds;
+    if (*cur < 0) *cur = 0;
+    return reset;
+}
+
 static void filter_feed_ui(void)
 {
-    int cur = 0, ftop = 0, rows, cols, avail, total, k;
+    int cur = 0, ftop = 0, rows, cols, avail, total, k, reset = 0;
 
     total = filter_option_count();
     if (filtered) {
@@ -2049,6 +2432,7 @@ static void filter_feed_ui(void)
     }
 
     for (;;) {
+        total = filter_option_count();
         get_size(&rows, &cols);
         avail = rows - 2;
         if (avail < 1) avail = 1;
@@ -2060,9 +2444,11 @@ static void filter_feed_ui(void)
 
         draw_filter_menu(cur, ftop);
         k = read_key();
+        status_msg[0] = '\0';        /* a message lasts until the next key */
 
         if (k == 27 || k == 'q' || k == 'Q' || k == KEY_EOF) {
-            set_msg("Filter unchanged.");
+            set_msg(reset ? "Feed deleted; showing ALL news."
+                          : "Filter unchanged.");
             return;
         }
         if (k == KEY_UP || k == 'p' || k == 'P') {
@@ -2073,6 +2459,12 @@ static void filter_feed_ui(void)
             cur = 0;
         } else if (k == KEY_END) {
             cur = total - 1;
+        } else if (k == 'a' || k == 'A') {
+            if (add_feed_core(NULL)) {
+                cur = (int)nfeeds;     /* highlight newly added feed */
+            }
+        } else if (k == 'd' || k == 'D') {
+            if (delete_selected_feed(&cur)) reset = 1;
         } else if (k == '\n' || k == '\r') {
             if (cur == 0) {
                 filtered = 0;
@@ -2086,7 +2478,7 @@ static void filter_feed_ui(void)
                 filter_feed[sizeof filter_feed - 1] = '\0';
                 rebuild_view(0);
                 sprintf(status_msg, "Filtered by: %.120s (%d items)",
-                        filter_feed, (int)view.n);
+                        filter_feed, (int)view_n);
             }
             return;
         }
@@ -2099,6 +2491,7 @@ static void filter_feed_ui(void)
 
 static void search_end(void)
 {
+    stat_ok = 0;
     searching = 0;
     qlen = 0;
     query[0] = '\0';
@@ -2108,8 +2501,9 @@ static void search_end(void)
 /* After the list changed (refresh, filter, new feed): move to a valid match. */
 static void search_anchor(void)
 {
-    size_t start = (sel >= 0 && (size_t)sel < view.n) ? (size_t)sel * 3 : 0;
+    size_t start = (sel >= 0 && (size_t)sel < view_n) ? (size_t)sel * 3 : 0;
 
+    stat_ok = 0;
     if (!hit_from(&hit, start))
         search_end();
     else
@@ -2135,7 +2529,7 @@ static void search_ui(void)
     strcpy(query, t);
     qlen = strlen(query);
     searching = 1;
-    start = (sel >= 0 && (size_t)sel < view.n) ? (size_t)sel * 3 : 0;
+    start = (sel >= 0 && (size_t)sel < view_n) ? (size_t)sel * 3 : 0;
     if (!hit_from(&hit, start)) {
         strcpy(query, oldq);
         qlen = oldlen;
@@ -2145,6 +2539,7 @@ static void search_ui(void)
         sprintf(status_msg, "No match for \"%s\"", shown);
         return;
     }
+    stat_ok = 0;
     sel = hit.d;
 }
 
@@ -2239,14 +2634,14 @@ int main(void)
     atexit(term_restore);
 
     if (nfeeds == 0) set_msg("No feeds yet. Press A to add one.");
-    else refresh_all();
+    else set_msg("Press R to refresh feeds.");
 
     while (running) {
         fix_view();
         draw();
         k = read_key();
         status_msg[0] = '\0';
-        n = (int)view.n;
+        n = (int)view_n;
         get_size(&rows, &cols);
 
         switch (k) {
@@ -2283,14 +2678,20 @@ int main(void)
             break;
         case KEY_DOWN: case KEY_RIGHT:
             if (searching) {
-                if (hit_next(&hit)) sel = hit.d;
+                if (hit_next(&hit)) {
+                    sel = hit.d;
+                    stat_step(1);
+                }
             } else if (k == KEY_DOWN && sel < n - 1) {
                 sel++;
             }
             break;
         case KEY_UP: case KEY_LEFT:
             if (searching) {
-                if (hit_prev(&hit)) sel = hit.d;
+                if (hit_prev(&hit)) {
+                    sel = hit.d;
+                    stat_step(-1);
+                }
             } else if (k == KEY_UP && sel > 0) {
                 sel--;
             }
@@ -2305,7 +2706,7 @@ int main(void)
         case '\n': case '\r':
             if (n > 0) {
                 idx = n - 1 - sel;
-                open_url(view.v[idx].link);
+                open_url(view_item((size_t)idx)->link);
             }
             break;
         case 'f': case 'F':
@@ -2324,8 +2725,9 @@ int main(void)
             break;
         }
     }
-    list_free(&view);
+    free(view_idx);
     list_free(&all);
+    pool_free();
     fflush(stdout);
     return 0;
 }
